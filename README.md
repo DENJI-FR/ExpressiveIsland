@@ -1,0 +1,9 @@
+# Expressive Island APKs
+
+Compiled Android builds from [`DENJI-FR/ExpressiveIsland`](https://github.com/DENJI-FR/ExpressiveIsland) (source on `main`).
+
+| Build | Source Commit | File | Download |
+| --- | --- | --- | --- |
+| `v1.0.0` (Debug) | `95df889` | `ExpressiveIsland-v1.0.0-debug.apk` | [Download APK](https://github.com/DENJI-FR/ExpressiveIsland/raw/apk/ExpressiveIsland-v1.0.0-debug.apk) |
+
+**Requirements:** Android 8.0+ (`minSdk 26`), compiled against Android SDK 35.
