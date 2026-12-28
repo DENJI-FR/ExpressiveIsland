@@ -1,6 +1,7 @@
 package com.expressiveisland.app.service
 
 import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
@@ -10,16 +11,42 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.service.quicksettings.TileService
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.expressiveisland.app.ExpressiveIslandApp
+import com.expressiveisland.app.model.DisplayProfileConfig
+import com.expressiveisland.app.model.ExpandedCardPosition
 import com.expressiveisland.app.model.HorizontalAlignment
 import com.expressiveisland.app.model.IslandSettings
+import com.expressiveisland.app.ui.IslandPillView
 import com.expressiveisland.app.util.BurnInController
 import com.expressiveisland.app.util.InstalledAppsLoader
 import com.expressiveisland.app.util.PauseNotificationManager
@@ -37,52 +64,118 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+private class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner, ViewModelStoreOwner {
+    private val lifecycleRegistry = LifecycleRegistry(this)
+    private val savedStateController = SavedStateRegistryController.create(this)
+    private val store = ViewModelStore()
+
+    override val lifecycle: Lifecycle get() = lifecycleRegistry
+    override val savedStateRegistry: SavedStateRegistry get() = savedStateController.savedStateRegistry
+    override val viewModelStore: ViewModelStore get() = store
+
+    fun start() {
+        savedStateController.performRestore(Bundle())
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+    }
+
+    fun destroy() {
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        store.clear()
+    }
+}
+
 class IslandAccessibilityService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var windowManager: WindowManager? = null
     private var keyguardManager: KeyguardManager? = null
-    private var overlayView: IslandOverlayCapsuleView? = null
 
-    private var currentSettings = IslandSettings()
+    private var composeOverlay: ComposeView? = null
+    private var overlayLifecycleOwner: OverlayLifecycleOwner? = null
+    private var currentWindowType: Int = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+
+    // Observable Compose state driving IslandPillView directly
+    private var uiSettings by mutableStateOf(IslandSettings())
+    private var uiEvent by mutableStateOf<IslandEvent>(IslandEvent.Idle)
+    private var uiIslandState by mutableStateOf(IslandState.IDLE)
+    private var uiContentAlpha by mutableStateOf(1f)
+    private var uiEffectAlpha by mutableStateOf(1f)
+    private var uiProfile by mutableStateOf(DisplayProfileConfig(enabled = true))
+    private var uiReplyFocused by mutableStateOf(false)
+
+    private var liveCalibration: LiveCalibrationOverride? = null
+    private var masterOverride: Boolean? = null
     private var currentForegroundPackage: String? = null
     private var launcherPackages: Set<String> = emptySet()
     private var isDeviceLocked = false
     private var lastActivityElapsedMs = SystemClock.elapsedRealtime()
+    private var lastBatteryPlugged = false
+
     private var burnInJob: Job? = null
-    private var transientModeJob: Job? = null
+    private var transientClearJob: Job? = null
+    private var shrinkWindowJob: Job? = null
 
     private val systemEventsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     isDeviceLocked = true
-                    updateOverlayVisibilityAndStyle()
+                    setIslandStateInternal(IslandState.IDLE)
+                    updateOverlayVisibilityAndLayout()
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     isDeviceLocked = keyguardManager?.isKeyguardLocked == true
                     lastActivityElapsedMs = SystemClock.elapsedRealtime()
-                    updateOverlayVisibilityAndStyle()
+                    updateOverlayVisibilityAndLayout()
                 }
                 Intent.ACTION_USER_PRESENT -> {
                     isDeviceLocked = false
                     lastActivityElapsedMs = SystemClock.elapsedRealtime()
-                    updateOverlayVisibilityAndStyle()
-                    triggerTransientMode(OverlayCapsuleMode.UNLOCKED, durationMs = 2_100L)
+                    updateOverlayVisibilityAndLayout()
+                    emitTimedTransient(IslandEvent.Unlocked(), durationMs = 2_200L)
+                }
+                Intent.ACTION_BATTERY_CHANGED -> {
+                    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+                    val pct = if (level >= 0) ((level * 100f) / scale).toInt() else IslandEventBus.batteryPercent.value
+                    val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+                    val justPluggedIn = plugged && !lastBatteryPlugged
+                    lastBatteryPlugged = plugged
+                    IslandEventBus.updateBattery(pct, plugged)
+                    if (justPluggedIn && uiSettings.enabledIntegrations.contains("Charging")) {
+                        lastActivityElapsedMs = SystemClock.elapsedRealtime()
+                        emitTimedTransient(IslandEvent.Charging(pct, true), durationMs = 3_200L)
+                    }
                 }
                 Intent.ACTION_POWER_CONNECTED -> {
-                    if (currentSettings.enabledIntegrations.contains("Charging")) {
+                    lastBatteryPlugged = true
+                    val pct = readBatteryPercentFallback()
+                    IslandEventBus.updateBattery(pct, true)
+                    if (uiSettings.enabledIntegrations.contains("Charging")) {
                         lastActivityElapsedMs = SystemClock.elapsedRealtime()
-                        triggerTransientMode(OverlayCapsuleMode.CHARGING, durationMs = 2_600L)
+                        emitTimedTransient(IslandEvent.Charging(pct, true), durationMs = 3_200L)
                     }
+                }
+                Intent.ACTION_POWER_DISCONNECTED -> {
+                    lastBatteryPlugged = false
+                    val pct = readBatteryPercentFallback()
+                    IslandEventBus.updateBattery(pct, false)
                 }
                 BluetoothDevice.ACTION_ACL_CONNECTED,
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
-                    if (currentSettings.enabledIntegrations.contains("Bluetooth") &&
+                    if (uiSettings.enabledIntegrations.contains("Bluetooth") &&
                         PermissionChecker.isNearbyDevicesGranted(this@IslandAccessibilityService)
                     ) {
+                        val device = getBluetoothDeviceExtra(intent)
+                        @SuppressLint("MissingPermission")
+                        val name = runCatching { device?.name }.getOrNull().orEmpty().ifBlank { "Bluetooth device" }
+                        val connected = intent.action == BluetoothDevice.ACTION_ACL_CONNECTED
                         lastActivityElapsedMs = SystemClock.elapsedRealtime()
-                        triggerTransientMode(OverlayCapsuleMode.BLUETOOTH, durationMs = 2_400L)
+                        emitTimedTransient(IslandEvent.Bluetooth(name, connected), durationMs = 2_800L)
                     }
                 }
             }
@@ -102,14 +195,24 @@ class IslandAccessibilityService : AccessibilityService() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_BATTERY_CHANGED)
             addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val stickyBattery = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(systemEventsReceiver, filter, Context.RECEIVER_EXPORTED)
         } else {
             registerReceiver(systemEventsReceiver, filter)
+        }
+        if (stickyBattery != null) {
+            val level = stickyBattery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = stickyBattery.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+            val pct = if (level >= 0) ((level * 100f) / scale).toInt() else 0
+            val plugged = stickyBattery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+            lastBatteryPlugged = plugged
+            IslandEventBus.updateBattery(pct, plugged)
         }
 
         ensureOverlayAttached()
@@ -117,23 +220,53 @@ class IslandAccessibilityService : AccessibilityService() {
         val repo = (application as ExpressiveIslandApp).preferencesRepository
         serviceScope.launch {
             repo.settingsFlow.collectLatest { settings ->
-                currentSettings = settings
-                updateOverlayLayout()
-                updateOverlayVisibilityAndStyle()
+                uiSettings = settings
+                if (masterOverride == settings.masterEnabled) {
+                    IslandEventBus.clearMasterEnabledOverride()
+                }
+                uiProfile = resolveActiveProfile()
+                updateOverlayVisibilityAndLayout()
             }
         }
 
         serviceScope.launch {
-            IslandNotificationListenerService.latestActivity.collectLatest { activity ->
-                val pkg = currentForegroundPackage
-                if (activity != null) {
-                    val suppressOwn = currentSettings.hideActivityInOwnApp && activity.packageName == pkg
-                    if (!suppressOwn) {
-                        lastActivityElapsedMs = SystemClock.elapsedRealtime()
-                        triggerTransientMode(OverlayCapsuleMode.NOTIFICATION, durationMs = 3_200L)
+            IslandEventBus.liveCalibrationOverride.collectLatest { override ->
+                liveCalibration = override
+                uiProfile = resolveActiveProfile()
+                updateOverlayVisibilityAndLayout()
+            }
+        }
+
+        serviceScope.launch {
+            IslandEventBus.masterEnabledOverride.collectLatest { override ->
+                masterOverride = override
+                if (override == false) {
+                    uiReplyFocused = false
+                    setIslandStateInternal(IslandState.IDLE)
+                }
+                updateOverlayVisibilityAndLayout()
+            }
+        }
+
+        serviceScope.launch {
+            IslandEventBus.currentEvent.collectLatest { event ->
+                val suppressed = shouldSuppressActivityInOwnApp(event)
+                val renderEvent = if (suppressed) IslandEvent.Idle else event
+                uiEvent = renderEvent
+
+                if (renderEvent is IslandEvent.Idle) {
+                    uiReplyFocused = false
+                    setIslandStateInternal(IslandState.IDLE)
+                } else {
+                    lastActivityElapsedMs = SystemClock.elapsedRealtime()
+                    if (uiIslandState == IslandState.IDLE) {
+                        setIslandStateInternal(IslandState.COMPACT)
+                    }
+                    if (renderEvent is IslandEvent.Notification && uiIslandState != IslandState.EXPANDED) {
+                        scheduleTransientClear(renderEvent, 4_200L)
                     }
                 }
-                updateOverlayVisibilityAndStyle()
+                updateOverlayVisibilityAndLayout()
             }
         }
 
@@ -150,11 +283,14 @@ class IslandAccessibilityService : AccessibilityService() {
         currentForegroundPackage = pkg
         if (changed) {
             lastActivityElapsedMs = SystemClock.elapsedRealtime()
+            if (uiIslandState == IslandState.EXPANDED && !uiReplyFocused && pkg != packageName) {
+                setIslandStateInternal(if (uiEvent != IslandEvent.Idle) IslandState.COMPACT else IslandState.IDLE)
+            }
         }
 
         // Auto-resume when returning Home after launching an App Compatibility shortcut
-        if (currentSettings.islandPaused &&
-            !currentSettings.pausedForShortcutPackage.isNullOrBlank() &&
+        if (uiSettings.islandPaused &&
+            !uiSettings.pausedForShortcutPackage.isNullOrBlank() &&
             launcherPackages.contains(pkg)
         ) {
             val repo = (application as ExpressiveIslandApp).preferencesRepository
@@ -165,13 +301,13 @@ class IslandAccessibilityService : AccessibilityService() {
             }
         }
 
-        updateOverlayVisibilityAndStyle()
+        updateOverlayVisibilityAndLayout()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        updateOverlayLayout()
-        updateOverlayVisibilityAndStyle()
+        uiProfile = resolveActiveProfile()
+        updateOverlayVisibilityAndLayout()
     }
 
     override fun onInterrupt() {
@@ -180,22 +316,29 @@ class IslandAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         burnInJob?.cancel()
-        transientModeJob?.cancel()
+        transientClearJob?.cancel()
+        shrinkWindowJob?.cancel()
         runCatching { unregisterReceiver(systemEventsReceiver) }
         removeOverlay()
+        IslandEventBus.setOverlayAttached(false)
         _isConnected.value = false
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun triggerTransientMode(mode: OverlayCapsuleMode, durationMs: Long) {
-        val view = overlayView ?: return
-        if (view.visibility != View.VISIBLE) return
-        transientModeJob?.cancel()
-        view.setMode(mode)
-        transientModeJob = serviceScope.launch {
+    private fun emitTimedTransient(event: IslandEvent, durationMs: Long) {
+        IslandEventBus.emitTransient(event)
+        scheduleTransientClear(event, durationMs)
+    }
+
+    private fun scheduleTransientClear(event: IslandEvent, durationMs: Long) {
+        transientClearJob?.cancel()
+        transientClearJob = serviceScope.launch {
             delay(durationMs)
-            overlayView?.setMode(OverlayCapsuleMode.IDLE)
+            // Never auto-dismiss while the user has the notification expanded or is typing a reply
+            if (uiIslandState != IslandState.EXPANDED && !uiReplyFocused) {
+                IslandEventBus.clearTransientIfMatches(event)
+            }
         }
     }
 
@@ -203,141 +346,310 @@ class IslandAccessibilityService : AccessibilityService() {
         burnInJob?.cancel()
         burnInJob = serviceScope.launch {
             while (isActive) {
-                if (overlayView?.visibility == View.VISIBLE) {
-                    applyBurnInAlpha()
+                val isIdle = uiEvent == IslandEvent.Idle && uiIslandState == IslandState.IDLE && liveCalibration == null
+                if (isIdle) {
+                    val idleMillis = (SystemClock.elapsedRealtime() - lastActivityElapsedMs).coerceAtLeast(0L)
+                    val alpha = BurnInController.computeAlpha(
+                        enabled = uiSettings.burnInEnabled,
+                        level = uiSettings.burnInLevel,
+                        idleMillis = idleMillis
+                    )
+                    uiContentAlpha = alpha.contentAlpha
+                    uiEffectAlpha = alpha.effectAlpha
+                } else {
+                    uiContentAlpha = 1f
+                    uiEffectAlpha = 1f
                 }
                 delay(1_000L)
             }
         }
     }
 
-    private fun ensureOverlayAttached() {
-        if (overlayView != null) return
-        val wm = windowManager ?: return
-        val capsule = IslandOverlayCapsuleView(this)
-        overlayView = capsule
-        runCatching {
-            wm.addView(capsule, buildLayoutParams())
-        }
-    }
-
-    private fun removeOverlay() {
-        val view = overlayView ?: return
-        runCatching { windowManager?.removeViewImmediate(view) }
-        overlayView = null
-    }
-
-    private fun updateOverlayLayout() {
-        val view = overlayView ?: return
-        val wm = windowManager ?: return
-        runCatching {
-            wm.updateViewLayout(view, buildLayoutParams())
-        }
-    }
-
-    private fun buildLayoutParams(): WindowManager.LayoutParams {
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val profile = if (isLandscape && currentSettings.landscapeConfig.enabled) {
-            currentSettings.landscapeConfig
+    private fun setIslandStateInternal(newState: IslandState) {
+        shrinkWindowJob?.cancel()
+        if (newState == IslandState.EXPANDED) {
+            uiIslandState = IslandState.EXPANDED
+            updateOverlayLayout(forceExpandedBounds = true)
         } else {
-            currentSettings.portraitConfig
-        }
-
-        // Allocate wider canvas window so Pixel spring morphs & overshoot never clip!
-        val baseWidthDp = (currentSettings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(64, 190)
-        val baseHeightDp = (34 + profile.capsuleHeightDeltaDp).coerceIn(22, 54)
-        val windowWidthDp = (baseWidthDp + 96).coerceAtLeast(220)
-        val windowHeightDp = (baseHeightDp + 24).coerceAtLeast(62)
-
-        val gravityHorizontal = when (HorizontalAlignment.fromName(profile.horizontalAlignment)) {
-            HorizontalAlignment.LEFT -> Gravity.START
-            HorizontalAlignment.CENTRE -> Gravity.CENTER_HORIZONTAL
-            HorizontalAlignment.RIGHT -> Gravity.END
-        }
-
-        return WindowManager.LayoutParams(
-            dp(windowWidthDp.toFloat()),
-            dp(windowHeightDp.toFloat()),
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or gravityHorizontal
-            x = dp(profile.horizontalOffsetDp.toFloat())
-            y = dp((4 + profile.verticalOffsetDp).coerceAtLeast(0).toFloat())
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            uiReplyFocused = false
+            uiIslandState = newState
+            // Allow spring collapse animation to finish before shrinking WindowManager bounds
+            shrinkWindowJob = serviceScope.launch {
+                delay(320L)
+                if (uiIslandState != IslandState.EXPANDED) {
+                    updateOverlayLayout(forceExpandedBounds = false)
+                }
             }
         }
     }
 
-    private fun updateOverlayVisibilityAndStyle() {
-        val view = overlayView ?: return
-        val settings = currentSettings
-        val pkg = currentForegroundPackage
+    private fun ensureOverlayAttached() {
+        if (composeOverlay != null) return
+        val wm = windowManager ?: return
 
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val profile = if (isLandscape && settings.landscapeConfig.enabled) {
-            settings.landscapeConfig
-        } else {
-            settings.portraitConfig
+        val lifecycleOwner = OverlayLifecycleOwner()
+        lifecycleOwner.start()
+
+        val view = ComposeView(this).apply {
+            setViewTreeLifecycleOwner(lifecycleOwner)
+            setViewTreeSavedStateRegistryOwner(lifecycleOwner)
+            setViewTreeViewModelStoreOwner(lifecycleOwner)
+            setContent {
+                val settings = uiSettings
+                val profile = uiProfile
+                val displayWidthDp = (resources.displayMetrics.widthPixels / resources.displayMetrics.density).dp
+                val idleWidth = (settings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(64, 210)
+                val idleHeight = (34 + profile.capsuleHeightDeltaDp).coerceIn(22, 58)
+                val expandedWidth = (displayWidthDp - 24.dp).coerceAtLeast(280.dp)
+
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    IslandPillView(
+                        islandState = uiIslandState,
+                        event = uiEvent,
+                        idleWidthDp = idleWidth,
+                        idleHeightDp = idleHeight,
+                        expandedCornerRadiusDp = settings.expandedCardCornerRadiusDp,
+                        expandedWidthDp = expandedWidth,
+                        outlineEnabled = settings.outlineEnabled,
+                        outlineThicknessDp = settings.outlineThicknessDp,
+                        outlineColorHex = settings.outlineColorHex,
+                        animatedHighlight = settings.animatedHighlight,
+                        highlightColorHex = settings.highlightColorHex,
+                        contentAlpha = uiContentAlpha,
+                        effectAlpha = uiEffectAlpha,
+                        onStateChange = { target ->
+                            if (target == IslandState.EXPANDED) {
+                                transientClearJob?.cancel()
+                            }
+                            setIslandStateInternal(target)
+                        },
+                        onReplyFocusChange = { focused ->
+                            if (uiReplyFocused != focused) {
+                                uiReplyFocused = focused
+                                updateOverlayLayout(forceExpandedBounds = uiIslandState == IslandState.EXPANDED)
+                            }
+                        },
+                        onMediaPlayPause = { IslandEventBus.toggleMediaPlayPause() },
+                        onMediaNext = { IslandEventBus.skipToNext() },
+                        onMediaPrevious = { IslandEventBus.skipToPrevious() },
+                        onMediaSeekTo = { IslandEventBus.seekTo(it) },
+                        onOpenEventApp = { ev ->
+                            openEventApp(ev)
+                            setIslandStateInternal(if (uiEvent != IslandEvent.Idle) IslandState.COMPACT else IslandState.IDLE)
+                        },
+                        onDismissEvent = { ev ->
+                            dismissEvent(ev)
+                            setIslandStateInternal(IslandState.IDLE)
+                        }
+                    )
+                }
+            }
         }
-        val orientationDisabled = isLandscape && !settings.landscapeConfig.enabled
-        val hiddenBySelectedApp = pkg != null && settings.hiddenPackages.contains(pkg)
-        val hiddenByStreaming = settings.hideInStreamingApps && pkg != null && STREAMING_PACKAGES.contains(pkg)
+
+        overlayLifecycleOwner = lifecycleOwner
+        composeOverlay = view
+
+        val attachedPrimary = runCatching {
+            wm.addView(view, buildLayoutParams(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, expandedBounds = false))
+            currentWindowType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        }.isSuccess
+
+        if (!attachedPrimary && Settings.canDrawOverlays(this)) {
+            val fallbackType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+            val attachedFallback = runCatching {
+                wm.addView(view, buildLayoutParams(fallbackType, expandedBounds = false))
+                currentWindowType = fallbackType
+            }.isSuccess
+            IslandEventBus.setOverlayAttached(attachedFallback)
+        } else {
+            IslandEventBus.setOverlayAttached(attachedPrimary)
+        }
+    }
+
+    private fun openEventApp(event: IslandEvent) {
+        when (event) {
+            is IslandEvent.MediaPlayback -> IslandEventBus.openActiveMediaApp()
+            is IslandEvent.Notification -> runCatching { event.contentIntent?.send() }
+            is IslandEvent.OngoingTimer -> runCatching { event.contentIntent?.send() }
+            is IslandEvent.Download -> runCatching { event.contentIntent?.send() }
+            is IslandEvent.Call -> runCatching { event.contentIntent?.send() }
+            else -> Unit
+        }
+    }
+
+    private fun dismissEvent(event: IslandEvent) {
+        when (event) {
+            is IslandEvent.Notification -> IslandEventBus.dismissNotificationByKey(event.key)
+            is IslandEvent.OngoingTimer -> IslandEventBus.dismissNotificationByKey(event.key)
+            is IslandEvent.Download -> IslandEventBus.dismissNotificationByKey(event.key)
+            is IslandEvent.Call -> IslandEventBus.dismissNotificationByKey(event.key)
+            else -> IslandEventBus.clearTransientIfMatches(event)
+        }
+    }
+
+    private fun removeOverlay() {
+        val view = composeOverlay
+        if (view != null) {
+            runCatching { windowManager?.removeViewImmediate(view) }
+        }
+        overlayLifecycleOwner?.destroy()
+        overlayLifecycleOwner = null
+        composeOverlay = null
+    }
+
+    private fun resolveActiveProfile(): DisplayProfileConfig {
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val live = liveCalibration
+        if (live != null && live.isLandscape == isLandscape) return live.config
+        return if (isLandscape && uiSettings.landscapeConfig.enabled) {
+            uiSettings.landscapeConfig
+        } else {
+            uiSettings.portraitConfig
+        }
+    }
+
+    private fun updateOverlayLayout(forceExpandedBounds: Boolean = uiIslandState == IslandState.EXPANDED) {
+        val view = composeOverlay ?: return
+        val wm = windowManager ?: return
+        runCatching {
+            wm.updateViewLayout(view, buildLayoutParams(currentWindowType, forceExpandedBounds))
+        }
+    }
+
+    private fun buildLayoutParams(windowType: Int, expandedBounds: Boolean): WindowManager.LayoutParams {
+        val profile = resolveActiveProfile()
+        val displayWidthPx = resources.displayMetrics.widthPixels
+
+        val alignment = HorizontalAlignment.fromName(profile.horizontalAlignment)
+        val horizontalOffsetPx = dp(profile.horizontalOffsetDp.toFloat())
+        val verticalOffsetPx = dp(profile.verticalOffsetDp.toFloat()) // Allows negative y down to -120.dp!
+
+        val windowWidthPx: Int
+        val windowHeightPx: Int
+        val xPx: Int
+        val yPx: Int
+
+        if (expandedBounds) {
+            windowWidthPx = (displayWidthPx - dp(16f)).coerceAtLeast(dp(280f))
+            windowHeightPx = WindowManager.LayoutParams.WRAP_CONTENT
+            xPx = 0
+            val cardPos = ExpandedCardPosition.fromName(profile.expandedCardPosition)
+            val baseTop = if (cardPos == ExpandedCardPosition.BELOW_STATUS_BAR) {
+                getStatusBarHeightPx() + dp(6f)
+            } else {
+                dp(4f)
+            }
+            yPx = baseTop + verticalOffsetPx
+        } else {
+            val baseWidthDp = (uiSettings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(64, 210)
+            val baseHeightDp = (34 + profile.capsuleHeightDeltaDp).coerceIn(22, 58)
+            windowWidthPx = dp(maxOf(baseWidthDp + 24, 232).toFloat())
+            windowHeightPx = dp((baseHeightDp + 24).coerceAtLeast(60).toFloat())
+            val alignOffset = when (alignment) {
+                HorizontalAlignment.LEFT -> -((displayWidthPx - windowWidthPx) / 2) + dp(8f)
+                HorizontalAlignment.CENTRE -> 0
+                HorizontalAlignment.RIGHT -> ((displayWidthPx - windowWidthPx) / 2) - dp(8f)
+            }
+            xPx = alignOffset + horizontalOffsetPx
+            yPx = verticalOffsetPx
+        }
+
+        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        val flags = if (uiReplyFocused && expandedBounds) {
+            baseFlags
+        } else {
+            baseFlags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        }
+
+        return WindowManager.LayoutParams(
+            windowWidthPx,
+            windowHeightPx,
+            windowType,
+            flags,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = xPx
+            y = yPx
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+        }
+    }
+
+    private fun updateOverlayVisibilityAndLayout() {
+        val view = composeOverlay ?: return
+        val settings = uiSettings
+        val pkg = currentForegroundPackage
+        val effectiveMaster = masterOverride ?: settings.masterEnabled
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val profile = resolveActiveProfile()
+        val isCalibrating = liveCalibration != null
+
+        val orientationDisabled = isLandscape && !profile.enabled && !isCalibrating
+        val hiddenBySelectedApp = !isCalibrating && pkg != null && settings.hiddenPackages.contains(pkg)
+        val hiddenByStreaming = !isCalibrating && settings.hideInStreamingApps &&
+            pkg != null && STREAMING_PACKAGES.contains(pkg)
         val hiddenByLockScreen = isDeviceLocked && !settings.showOnLockScreen
 
-        val shouldShow = settings.masterEnabled &&
+        val hasActiveEvent = uiEvent != IslandEvent.Idle && !shouldSuppressActivityInOwnApp(uiEvent)
+        val shouldShow = effectiveMaster &&
             !settings.islandPaused &&
-            settings.alwaysOnCapsule &&
+            (isCalibrating || settings.alwaysOnCapsule || hasActiveEvent) &&
             !orientationDisabled &&
             !hiddenBySelectedApp &&
             !hiddenByStreaming &&
             !hiddenByLockScreen
 
         view.visibility = if (shouldShow) View.VISIBLE else View.GONE
-        if (!shouldShow) return
+        if (shouldShow) {
+            updateOverlayLayout(forceExpandedBounds = uiIslandState == IslandState.EXPANDED)
+        }
+    }
 
-        val strokeHex = if (settings.animatedHighlight) {
-            settings.highlightColorHex
+    private fun shouldSuppressActivityInOwnApp(event: IslandEvent): Boolean {
+        if (!uiSettings.hideActivityInOwnApp) return false
+        val fg = currentForegroundPackage ?: return false
+        return when (event) {
+            is IslandEvent.MediaPlayback -> event.packageName == fg
+            is IslandEvent.Notification -> event.packageName == fg
+            else -> false
+        }
+    }
+
+    private fun getStatusBarHeightPx(): Int {
+        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId) else dp(28f)
+    }
+
+    private fun readBatteryPercentFallback(): Int {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        return if (pct in 0..100) pct else IslandEventBus.batteryPercent.value
+    }
+
+    private fun getBluetoothDeviceExtra(intent: Intent): BluetoothDevice? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
         } else {
-            settings.outlineColorHex
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
         }
-        view.configure(
-            baseWidthDp = (settings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(64, 190),
-            baseHeightDp = (34 + profile.capsuleHeightDeltaDp).coerceIn(22, 54),
-            strokeEnabled = settings.outlineEnabled,
-            animatedHighlight = settings.animatedHighlight,
-            strokeThicknessDp = settings.outlineThicknessDp,
-            strokeColorHex = strokeHex
-        )
-        applyBurnInAlpha()
     }
 
-    private fun applyBurnInAlpha() {
-        val settings = currentSettings
-        val view = overlayView ?: return
-        val isActiveAnimation = view.getCurrentMode() != OverlayCapsuleMode.IDLE
-        if (isActiveAnimation) {
-            view.setBurnInAlpha(1f, 1f)
-            return
-        }
-        val idleMillis = (SystemClock.elapsedRealtime() - lastActivityElapsedMs).coerceAtLeast(0L)
-        val burnInAlpha = BurnInController.computeAlpha(
-            enabled = settings.burnInEnabled,
-            level = settings.burnInLevel,
-            idleMillis = idleMillis
-        )
-        view.setBurnInAlpha(burnInAlpha.contentAlpha, burnInAlpha.effectAlpha)
-    }
-
-    private fun dp(value: Float): Int =
-        (value * resources.displayMetrics.density).toInt()
+    private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
         private val _isConnected = MutableStateFlow(false)

@@ -20,6 +20,7 @@ import androidx.navigation.compose.rememberNavController
 import com.expressiveisland.app.model.IslandRoutes
 import com.expressiveisland.app.model.IslandSettings
 import com.expressiveisland.app.service.IslandAccessibilityService
+import com.expressiveisland.app.service.IslandEventBus
 import com.expressiveisland.app.ui.AppCompatibilityScreen
 import com.expressiveisland.app.ui.AppearanceScreen
 import com.expressiveisland.app.ui.BurnInProtectionScreen
@@ -88,6 +89,7 @@ class MainActivity : ComponentActivity() {
                             settings = settings,
                             permissions = permissionStatuses,
                             onToggleMaster = { enable ->
+                                IslandEventBus.setMasterEnabledImmediate(enable)
                                 scope.launch {
                                     repo.setMasterEnabled(enable)
                                     if (enable && settings.islandPaused) {
@@ -234,6 +236,7 @@ class MainActivity : ComponentActivity() {
                             title = "Portrait Calibration",
                             subtitle = "Adjust position and dimensions for portrait display mode.",
                             sectionTitle = "PORTRAIT CONTROLS",
+                            isLandscapeProfile = false,
                             initialConfig = settings.portraitConfig,
                             onBack = { navController.popBackStack() },
                             onSave = { config -> scope.launch { repo.setPortraitConfig(config) } }
@@ -245,6 +248,7 @@ class MainActivity : ComponentActivity() {
                             title = "Landscape Calibration",
                             subtitle = "Adjust position and dimensions for landscape display mode.",
                             sectionTitle = "LANDSCAPE CONTROLS",
+                            isLandscapeProfile = true,
                             initialConfig = settings.landscapeConfig,
                             onBack = { navController.popBackStack() },
                             onSave = { config -> scope.launch { repo.setLandscapeConfig(config) } }

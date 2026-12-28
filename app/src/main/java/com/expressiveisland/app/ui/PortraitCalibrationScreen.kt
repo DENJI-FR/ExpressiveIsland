@@ -1,6 +1,5 @@
 package com.expressiveisland.app.ui
 
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -33,6 +31,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,24 +40,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.expressiveisland.app.model.DisplayProfileConfig
 import com.expressiveisland.app.model.ExpandedCardPosition
 import com.expressiveisland.app.model.HorizontalAlignment
-import com.expressiveisland.app.ui.components.CapsulePreviewState
-import com.expressiveisland.app.ui.components.ExpressiveCapsulePreview
+import com.expressiveisland.app.service.IslandEventBus
 import com.expressiveisland.app.ui.components.IslandCard
 import com.expressiveisland.app.ui.components.IslandDottedSlider
 import com.expressiveisland.app.ui.components.IslandRadioIndicator
+import com.expressiveisland.app.ui.components.IslandStatusDot
 import com.expressiveisland.app.ui.components.IslandTopBar
+import com.expressiveisland.app.ui.components.PrimaryPillButton
 import com.expressiveisland.app.ui.components.SectionHeader
 import com.expressiveisland.app.ui.components.SegmentedPillSelector
-import com.expressiveisland.app.ui.theme.IslandMotion
 import com.expressiveisland.app.ui.theme.IslandTheme
 import com.expressiveisland.app.ui.theme.expressivePressScale
+import com.expressiveisland.app.util.PermissionChecker
 import kotlin.math.roundToInt
 
 @Composable
@@ -65,24 +67,32 @@ fun ProfileCalibrationScreen(
     title: String,
     subtitle: String,
     sectionTitle: String,
+    isLandscapeProfile: Boolean,
     initialConfig: DisplayProfileConfig,
     onBack: () -> Unit,
     onSave: (DisplayProfileConfig) -> Unit
 ) {
     val palette = IslandTheme.palette
+    val context = LocalContext.current
+    val overlayAttached by IslandEventBus.isOverlayAttached.collectAsStateWithLifecycle()
     var draft by remember(initialConfig) { mutableStateOf(initialConfig) }
 
+    // Push every slider/alignment change immediately to WindowManager.updateViewLayout()
+    LaunchedEffect(draft, isLandscapeProfile) {
+        IslandEventBus.setLiveCalibrationOverride(
+            isLandscape = isLandscapeProfile,
+            config = draft
+        )
+    }
+
+    // Clear unsaved preview override when exiting the screen
+    DisposableEffect(isLandscapeProfile) {
+        onDispose {
+            IslandEventBus.setLiveCalibrationOverride(isLandscapeProfile, null)
+        }
+    }
+
     val selectedAlignment = HorizontalAlignment.fromName(draft.horizontalAlignment)
-    val previewOffsetX by animateDpAsState(
-        targetValue = (draft.horizontalOffsetDp * 0.6f).dp,
-        animationSpec = IslandMotion.spatialSpring(),
-        label = "calOffsetX"
-    )
-    val previewOffsetY by animateDpAsState(
-        targetValue = (draft.verticalOffsetDp * 0.35f).dp,
-        animationSpec = IslandMotion.spatialSpring(),
-        label = "calOffsetY"
-    )
 
     Column(
         modifier = Modifier
@@ -91,30 +101,6 @@ fun ProfileCalibrationScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Live calibration pill indicator matching screenshots 1 & 5
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp, start = 16.dp, end = 16.dp),
-            contentAlignment = when (selectedAlignment) {
-                HorizontalAlignment.LEFT -> Alignment.CenterStart
-                HorizontalAlignment.CENTRE -> Alignment.Center
-                HorizontalAlignment.RIGHT -> Alignment.CenterEnd
-            }
-        ) {
-            ExpressiveCapsulePreview(
-                state = CapsulePreviewState.RECORDING,
-                baseWidthDp = (108 + draft.capsuleWidthDeltaDp).coerceIn(72, 190),
-                capsuleHeightDp = (36 + draft.capsuleHeightDeltaDp).coerceIn(26, 54).dp,
-                outlineEnabled = true,
-                outlineThicknessDp = 1,
-                outlineColor = Color(0xFF262A34),
-                animatedHighlight = false,
-                highlightColor = palette.accent,
-                modifier = Modifier.offset(x = previewOffsetX, y = previewOffsetY)
-            )
-        }
-
         IslandTopBar(title = title, onBack = onBack)
 
         LazyColumn(
@@ -129,6 +115,47 @@ fun ProfileCalibrationScreen(
                     color = palette.textSecondary,
                     modifier = Modifier.padding(horizontal = 4.dp)
                 )
+            }
+
+            item {
+                IslandCard {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IslandStatusDot(
+                                color = if (overlayAttached) palette.statusGreen else palette.statusRed,
+                                size = 9.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = if (overlayAttached) {
+                                    "Live overlay active over camera cut-out"
+                                } else {
+                                    "Accessibility overlay not running"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (overlayAttached) palette.statusGreen else palette.statusRed
+                            )
+                        }
+                        Text(
+                            text = if (overlayAttached) {
+                                "Sliders move the real floating pill in real time via WindowManager."
+                            } else {
+                                "Enable Expressive Island in Accessibility settings to position the live overlay over your punch-hole camera."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary
+                        )
+                        if (!overlayAttached) {
+                            PrimaryPillButton(
+                                text = "Enable Accessibility",
+                                onClick = { PermissionChecker.openAccessibilitySettings(context) }
+                            )
+                        }
+                    }
+                }
             }
 
             item {
@@ -156,7 +183,7 @@ fun ProfileCalibrationScreen(
                 CalibrationSliderRow(
                     label = "Horizontal offset",
                     value = draft.horizontalOffsetDp,
-                    range = -120..120,
+                    range = -160..160,
                     decrementIcon = Icons.AutoMirrored.Rounded.ArrowBack,
                     incrementIcon = Icons.AutoMirrored.Rounded.ArrowForward,
                     onValueChange = { draft = draft.copy(horizontalOffsetDp = it) }
@@ -167,7 +194,7 @@ fun ProfileCalibrationScreen(
                 CalibrationSliderRow(
                     label = "Vertical offset",
                     value = draft.verticalOffsetDp,
-                    range = -40..60,
+                    range = -120..120,
                     decrementIcon = Icons.Rounded.ArrowUpward,
                     incrementIcon = Icons.Rounded.ArrowDownward,
                     onValueChange = { draft = draft.copy(verticalOffsetDp = it) }
@@ -217,7 +244,7 @@ fun ProfileCalibrationScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(16.dp))
-                                    .background(if (selected) palette.navyCard else Color.Transparent)
+                                    .background(if (selected) palette.navyCard else androidx.compose.ui.graphics.Color.Transparent)
                                     .clickable { draft = draft.copy(expandedCardPosition = pos.name) }
                                     .padding(horizontal = 16.dp, vertical = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically

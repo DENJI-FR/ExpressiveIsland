@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.expressiveisland.app.BuildConfig
 import com.expressiveisland.app.model.AllPermissionStatuses
 import com.expressiveisland.app.model.IslandSettings
+import com.expressiveisland.app.service.IslandEventBus
 import com.expressiveisland.app.service.IslandNotificationListenerService
 import com.expressiveisland.app.ui.components.IconBadge
 import com.expressiveisland.app.ui.components.IslandCard
@@ -121,6 +122,9 @@ fun NotificationsScreen(
     val palette = IslandTheme.palette
     val context = LocalContext.current
     val latest by IslandNotificationListenerService.latestActivity.collectAsStateWithLifecycle()
+    val liveCall by IslandEventBus.activeCall.collectAsStateWithLifecycle()
+    val liveTimer by IslandEventBus.activeTimer.collectAsStateWithLifecycle()
+    val liveMedia by IslandEventBus.activeMedia.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier
@@ -168,6 +172,29 @@ fun NotificationsScreen(
                                 onClick = { PermissionChecker.openNotificationListenerSettings(context) }
                             )
                         }
+                    }
+                }
+            }
+
+            item {
+                SectionHeader(title = "LIVE ISLAND EVENTS", modifier = Modifier.padding(horizontal = 0.dp))
+                IslandCard {
+                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Call: ${liveCall?.let { "${it.callerName} (${it.statusText})" } ?: "None"}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (liveCall != null) palette.statusGreen else palette.textSecondary
+                        )
+                        Text(
+                            text = "Timer: ${liveTimer?.title ?: "None"}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (liveTimer != null) palette.statusAmber else palette.textSecondary
+                        )
+                        Text(
+                            text = "Media: ${liveMedia?.let { "${it.title} — ${it.artist}" } ?: "None"}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (liveMedia != null) palette.accentSoft else palette.textSecondary
+                        )
                     }
                 }
             }

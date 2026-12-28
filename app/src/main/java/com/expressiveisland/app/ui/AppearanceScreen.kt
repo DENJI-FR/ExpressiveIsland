@@ -10,6 +10,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -62,10 +63,14 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.expressiveisland.app.model.IslandSettings
+import com.expressiveisland.app.service.IslandEventBus
 import com.expressiveisland.app.ui.components.CapsuleOutlineBadge
 import com.expressiveisland.app.ui.components.CapsulePreviewState
 import com.expressiveisland.app.ui.components.ExpressiveCapsulePreview
@@ -100,17 +105,26 @@ fun AppearanceScreen(
     onCornerRadiusChange: (Int) -> Unit
 ) {
     val palette = IslandTheme.palette
+    val liveMedia by IslandEventBus.activeMedia.collectAsStateWithLifecycle()
     var selectedTab by remember { mutableIntStateOf(0) }
     var colorDialogTarget by remember { mutableStateOf<String?>(null) }
     var previewState by remember { mutableStateOf(CapsulePreviewState.IDLE) }
 
     var isPlayingSample by remember { mutableStateOf(false) }
     var sampleProgress by remember { mutableFloatStateOf(0.36f) }
+    var mediaTickerMs by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(isPlayingSample) {
-        while (isPlayingSample) {
-            delay(100L)
-            sampleProgress = (sampleProgress + 0.004f).let { if (it > 1f) 0f else it }
+    LaunchedEffect(liveMedia, isPlayingSample) {
+        if (liveMedia != null) {
+            while (liveMedia?.isPlaying == true) {
+                mediaTickerMs = android.os.SystemClock.elapsedRealtime()
+                delay(250L)
+            }
+        } else {
+            while (isPlayingSample) {
+                delay(100L)
+                sampleProgress = (sampleProgress + 0.004f).let { if (it > 1f) 0f else it }
+            }
         }
     }
 
@@ -394,8 +408,18 @@ fun AppearanceScreen(
                         animationSpec = IslandMotion.spatialSpring(),
                         label = "expandedCornerRadius"
                     )
+                    val media = liveMedia
+                    val isPlayingNow = media?.isPlaying ?: isPlayingSample
+                    val computedProgress = if (media != null && media.durationMs > 0L) {
+                        val posMs = media.estimatedPositionMs(
+                            nowElapsedMs = if (mediaTickerMs > 0L) mediaTickerMs else android.os.SystemClock.elapsedRealtime()
+                        )
+                        (posMs.toFloat() / media.durationMs.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        sampleProgress
+                    }
                     val animatedProgress by animateFloatAsState(
-                        targetValue = sampleProgress,
+                        targetValue = computedProgress,
                         animationSpec = tween(90),
                         label = "sampleProgress"
                     )
@@ -413,9 +437,9 @@ fun AppearanceScreen(
                                         .padding(horizontal = 18.dp, vertical = 18.dp)
                                 ) {
                                     Text(
-                                        text = "PREVIEW",
+                                        text = if (media != null) "LIVE MEDIA SESSION" else "PREVIEW",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = palette.sectionLabel
+                                        color = if (media != null) palette.statusGreen else palette.sectionLabel
                                     )
                                     Spacer(modifier = Modifier.height(14.dp))
                                     Surface(
@@ -426,38 +450,52 @@ fun AppearanceScreen(
                                     ) {
                                         Column(modifier = Modifier.padding(20.dp)) {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(64.dp)
-                                                        .clip(RoundedCornerShape(16.dp))
-                                                        .background(
-                                                            Brush.linearGradient(
-                                                                listOf(Color(0xFF3E4C6E), Color(0xFF232A3C))
-                                                            )
-                                                        ),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Image,
-                                                        contentDescription = null,
-                                                        tint = Color(0xFF9FB0D4),
-                                                        modifier = Modifier.size(32.dp)
+                                                val art = media?.albumArt
+                                                if (art != null && !art.isRecycled) {
+                                                    Image(
+                                                        bitmap = art.asImageBitmap(),
+                                                        contentDescription = media.title,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier
+                                                            .size(64.dp)
+                                                            .clip(RoundedCornerShape(16.dp))
                                                     )
+                                                } else {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(64.dp)
+                                                            .clip(RoundedCornerShape(16.dp))
+                                                            .background(
+                                                                Brush.linearGradient(
+                                                                    listOf(Color(0xFF3E4C6E), Color(0xFF232A3C))
+                                                                )
+                                                            ),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Image,
+                                                            contentDescription = null,
+                                                            tint = Color(0xFF9FB0D4),
+                                                            modifier = Modifier.size(32.dp)
+                                                        )
+                                                    }
                                                 }
                                                 Spacer(modifier = Modifier.width(16.dp))
                                                 Column {
                                                     Text(
-                                                        text = "Midnight Drive",
+                                                        text = media?.title ?: "Midnight Drive",
                                                         style = MaterialTheme.typography.titleMedium.copy(
                                                             fontSize = 18.sp
                                                         ),
-                                                        color = Color.White
+                                                        color = Color.White,
+                                                        maxLines = 1
                                                     )
                                                     Spacer(modifier = Modifier.height(4.dp))
                                                     Text(
-                                                        text = "Sample artist",
+                                                        text = media?.artist?.ifBlank { media.packageName } ?: "Sample artist",
                                                         style = MaterialTheme.typography.bodyLarge,
-                                                        color = Color(0xFF9CA3AF)
+                                                        color = Color(0xFF9CA3AF),
+                                                        maxLines = 1
                                                     )
                                                 }
                                             }
@@ -478,7 +516,11 @@ fun AppearanceScreen(
                                                 )
                                             }
                                             Spacer(modifier = Modifier.height(6.dp))
-                                            val totalSec = 236
+                                            val totalSec = if (media != null && media.durationMs > 0L) {
+                                                (media.durationMs / 1000L).toInt()
+                                            } else {
+                                                236
+                                            }
                                             val elapsedSec = (totalSec * animatedProgress).roundToInt()
                                             val remainingSec = (totalSec - elapsedSec).coerceAtLeast(0)
                                             Row(
@@ -509,7 +551,11 @@ fun AppearanceScreen(
                                                         .clip(CircleShape)
                                                         .background(Color(0xFF252E3F))
                                                         .clickable {
-                                                            sampleProgress = (sampleProgress - 0.15f).coerceAtLeast(0f)
+                                                            if (media != null) {
+                                                                IslandEventBus.skipToPrevious()
+                                                            } else {
+                                                                sampleProgress = (sampleProgress - 0.15f).coerceAtLeast(0f)
+                                                            }
                                                         },
                                                     contentAlignment = Alignment.Center
                                                 ) {
@@ -522,12 +568,18 @@ fun AppearanceScreen(
                                                         .expressivePressScale(0.88f)
                                                         .clip(CircleShape)
                                                         .background(Color.White)
-                                                        .clickable { isPlayingSample = !isPlayingSample },
+                                                        .clickable {
+                                                            if (media != null) {
+                                                                IslandEventBus.toggleMediaPlayPause()
+                                                            } else {
+                                                                isPlayingSample = !isPlayingSample
+                                                            }
+                                                        },
                                                     contentAlignment = Alignment.Center
                                                 ) {
                                                     Icon(
-                                                        imageVector = if (isPlayingSample) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                                        contentDescription = if (isPlayingSample) "Pause" else "Play",
+                                                        imageVector = if (isPlayingNow) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                                        contentDescription = if (isPlayingNow) "Pause" else "Play",
                                                         tint = Color.Black,
                                                         modifier = Modifier.size(28.dp)
                                                     )
@@ -540,7 +592,11 @@ fun AppearanceScreen(
                                                         .clip(CircleShape)
                                                         .background(Color(0xFF252E3F))
                                                         .clickable {
-                                                            sampleProgress = (sampleProgress + 0.15f).coerceAtMost(1f)
+                                                            if (media != null) {
+                                                                IslandEventBus.skipToNext()
+                                                            } else {
+                                                                sampleProgress = (sampleProgress + 0.15f).coerceAtMost(1f)
+                                                            }
                                                         },
                                                     contentAlignment = Alignment.Center
                                                 ) {
