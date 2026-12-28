@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Expressive Island</string>
+    <string name="accessibility_service_label">Expressive Island Overlay</string>
+    <string name="accessibility_service_description">Displays Expressive Island around your camera cut-out and detects supported app and window changes, including hiding in selected apps.</string>
+    <string name="notification_listener_label">Expressive Island Notifications</string>
+    <string name="qs_tile_label">Expressive Island</string>
+    <string name="channel_pause_status_name">Pause status</string>
+    <string name="channel_pause_status_desc">Shows when Expressive Island is paused with a quick Restore action.</string>
+</resources>
