@@ -2,7 +2,7 @@ package com.expressiveisland.app.ui
 
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -16,7 +16,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -36,6 +35,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -45,7 +47,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.ArrowUpward
@@ -79,6 +80,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -104,6 +106,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
@@ -112,6 +115,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -135,11 +139,12 @@ import kotlin.math.abs
 import kotlin.math.sin
 
 /**
- * 3-state ultra-bouncy spring morphing engine (IDLE, COMPACT, EXPANDED) supporting:
- * - Opening/closing springs configured by BounceIntensity (default EXTRA_BOUNCY: 0.52f open / 0.65f close)
- * - Width, Height, Corner Radius, Offset, and AnimatedContent scale-in bounce
- * - Full non-conflicting gesture detection with EFFECT_CLICK / EFFECT_DOUBLE_CLICK / EFFECT_HEAVY_CLICK haptics
- * - All live Android integrations (Media, Calls, Timers, Downloads, Charging, Bluetooth, Recording, Hotspot, Nav, Feedback)
+ * 3-state ultra-bouncy spring morphing engine (IDLE, COMPACT, EXPANDED):
+ * - Single SizeTransform source of truth so width/height/corner never fight or clip vertically
+ * - Stable contentKey prevents AnimatedContent crossfading/ghosting on live progress/metadata updates
+ * - Realistic centered dimensions: IDLE 36-48dp x 28-32dp, COMPACT 160-260dp x 36dp, EXPANDED 92% (max 380dp) x wrapContentHeight
+ * - Infinite animations and clock coroutines pause completely when idle, collapsed, or screen off
+ * - Full gesture detection with EFFECT_CLICK / EFFECT_DOUBLE_CLICK / EFFECT_HEAVY_CLICK haptics
  */
 @Composable
 fun IslandPillView(
@@ -148,7 +153,6 @@ fun IslandPillView(
     idleWidthDp: Int,
     idleHeightDp: Int,
     expandedCornerRadiusDp: Int,
-    expandedWidthDp: Dp,
     bounceIntensity: BounceIntensity,
     outlineEnabled: Boolean,
     outlineThicknessDp: Int,
@@ -165,6 +169,8 @@ fun IslandPillView(
     swipeUpToDismiss: Boolean,
     swipeHorizontalSwitch: Boolean,
     hapticFeedbackEnabled: Boolean,
+    isScreenOn: Boolean = true,
+    isOverlayVisible: Boolean = true,
     onExecuteAction: (GestureAction) -> Unit,
     onStateChange: (IslandState) -> Unit,
     onCycleActivity: (Int) -> Unit,
@@ -179,112 +185,119 @@ fun IslandPillView(
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    var showInlineReply by remember(event, islandState) { mutableStateOf(false) }
+    val isActive = isScreenOn && isOverlayVisible
+    val eventKey = event.contentIdentity()
+
+    val currentEvent by rememberUpdatedState(event)
+    val currentSingleTap by rememberUpdatedState(singleTapAction)
+    val currentDoubleTap by rememberUpdatedState(doubleTapAction)
+    val currentLongPress by rememberUpdatedState(longPressAction)
+    val currentSwipeUp by rememberUpdatedState(swipeUpToDismiss)
+    val currentSwipeHorizontal by rememberUpdatedState(swipeHorizontalSwitch)
+    val currentHapticsEnabled by rememberUpdatedState(hapticFeedbackEnabled)
+
+    var showInlineReply by remember(eventKey, islandState) { mutableStateOf(false) }
 
     LaunchedEffect(showInlineReply, islandState) {
         onReplyFocusChange(islandState == IslandState.EXPANDED && showInlineReply)
     }
 
     val isOpening = islandState == IslandState.EXPANDED
-    val dpSpringSpec = if (isOpening) {
-        spring<Dp>(
-            dampingRatio = bounceIntensity.openDampingRatio,
-            stiffness = Spring.StiffnessMediumLow
-        )
-    } else {
-        spring<Dp>(
-            dampingRatio = bounceIntensity.closeDampingRatio,
-            stiffness = Spring.StiffnessMedium
-        )
-    }
-    val sizeSpringSpec = if (isOpening) {
-        spring<IntSize>(
-            dampingRatio = bounceIntensity.openDampingRatio,
-            stiffness = Spring.StiffnessMediumLow
-        )
-    } else {
-        spring<IntSize>(
-            dampingRatio = bounceIntensity.closeDampingRatio,
-            stiffness = Spring.StiffnessMedium
-        )
-    }
-    val contentPopSpring = spring<Float>(
-        dampingRatio = bounceIntensity.contentDampingRatio,
-        stiffness = Spring.StiffnessMediumLow
-    )
-
-    val targetWidth = when (islandState) {
-        IslandState.IDLE -> idleWidthDp.dp
-        IslandState.COMPACT -> when (event) {
-            is IslandEvent.MediaPlayback -> 198.dp
-            is IslandEvent.Notification -> 186.dp
-            is IslandEvent.OngoingTimer -> 174.dp
-            is IslandEvent.Download -> 174.dp
-            is IslandEvent.Charging -> 176.dp
-            is IslandEvent.Bluetooth -> if (event.batteryPercent != null) 198.dp else 184.dp
-            is IslandEvent.Call -> 194.dp
-            is IslandEvent.ScreenRecording -> 166.dp
-            is IslandEvent.Hotspot -> 158.dp
-            is IslandEvent.Navigation -> 194.dp
-            is IslandEvent.SystemFeedback -> 186.dp
-            is IslandEvent.Unlocked -> 148.dp
-            IslandEvent.Idle -> idleWidthDp.dp
+    val dpSpringSpec = remember(isOpening, bounceIntensity) {
+        if (isOpening) {
+            spring<Dp>(
+                dampingRatio = bounceIntensity.openDampingRatio,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        } else {
+            spring<Dp>(
+                dampingRatio = bounceIntensity.closeDampingRatio,
+                stiffness = Spring.StiffnessMedium
+            )
         }
-        IslandState.EXPANDED -> expandedWidthDp
+    }
+    val sizeSpringSpec = remember(isOpening, bounceIntensity) {
+        if (isOpening) {
+            spring<IntSize>(
+                dampingRatio = bounceIntensity.openDampingRatio,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        } else {
+            spring<IntSize>(
+                dampingRatio = bounceIntensity.closeDampingRatio,
+                stiffness = Spring.StiffnessMedium
+            )
+        }
+    }
+    val contentPopSpring = remember(bounceIntensity) {
+        spring<Float>(
+            dampingRatio = bounceIntensity.contentDampingRatio,
+            stiffness = Spring.StiffnessMediumLow
+        )
     }
 
-    val targetPillHeight = when (islandState) {
-        IslandState.IDLE -> idleHeightDp.dp
-        IslandState.COMPACT -> idleHeightDp.coerceAtLeast(36).dp
-        IslandState.EXPANDED -> idleHeightDp.coerceAtLeast(36).dp
-    }
-
+    val compactHeightDp = maxOf(idleHeightDp, 36).dp
+    val clampedExpandedCorner = expandedCornerRadiusDp.coerceIn(16, 36).dp
     val targetCornerRadius = when (islandState) {
-        IslandState.IDLE, IslandState.COMPACT -> (idleHeightDp / 2f).coerceAtLeast(18f).dp
-        IslandState.EXPANDED -> expandedCornerRadiusDp.coerceIn(16, 48).dp
+        IslandState.IDLE -> (idleHeightDp / 2f).coerceIn(14f, 24f).dp
+        IslandState.COMPACT -> (compactHeightDp / 2f)
+        IslandState.EXPANDED -> clampedExpandedCorner
     }
-
     val targetOffsetY = when (islandState) {
         IslandState.IDLE -> 0.dp
         IslandState.COMPACT -> 1.dp
-        IslandState.EXPANDED -> 4.dp
+        IslandState.EXPANDED -> 2.dp
     }
 
-    val animatedWidth by animateDpAsState(targetValue = targetWidth, animationSpec = dpSpringSpec, label = "islandWidth")
-    val animatedPillHeight by animateDpAsState(targetValue = targetPillHeight, animationSpec = dpSpringSpec, label = "islandPillHeight")
-    val animatedCorner by animateDpAsState(targetValue = targetCornerRadius, animationSpec = dpSpringSpec, label = "islandCorner")
-    val animatedOffsetY by animateDpAsState(targetValue = targetOffsetY, animationSpec = dpSpringSpec, label = "islandOffsetY")
+    val animatedCornerState = animateDpAsState(targetValue = targetCornerRadius, animationSpec = dpSpringSpec, label = "islandCorner")
+    val animatedOffsetYState = animateDpAsState(targetValue = targetOffsetY, animationSpec = dpSpringSpec, label = "islandOffsetY")
 
-    val infiniteTransition = rememberInfiniteTransition(label = "islandEffects")
-    val highlightAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(animation = tween(durationMillis = 2800, easing = LinearEasing), repeatMode = RepeatMode.Restart),
-        label = "islandHighlightAngle"
-    )
-    val breatheScale by infiniteTransition.animateFloat(
-        initialValue = 0.88f,
-        targetValue = 1.12f,
-        animationSpec = infiniteRepeatable(animation = tween(durationMillis = 1900, easing = IslandMotion.EmphasizedStandard), repeatMode = RepeatMode.Reverse),
-        label = "islandBreathe"
-    )
+    // Only run infinite highlight/breathe animations when the overlay is visible on a live screen
+    val shouldRunHighlight = isActive && animatedHighlight && islandState != IslandState.EXPANDED
+    val highlightAngle = if (shouldRunHighlight) {
+        val infiniteTransition = rememberInfiniteTransition(label = "islandHighlight")
+        val angle by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(animation = tween(durationMillis = 2800, easing = LinearEasing), repeatMode = RepeatMode.Restart),
+            label = "islandHighlightAngle"
+        )
+        angle
+    } else {
+        0f
+    }
+
+    val shouldRunBreathe = isActive && (
+        (islandState == IslandState.IDLE && event == IslandEvent.Idle) ||
+            (islandState == IslandState.COMPACT && event is IslandEvent.ScreenRecording)
+        )
+    val breatheScale = if (shouldRunBreathe) {
+        val infiniteTransition = rememberInfiniteTransition(label = "islandBreathe")
+        val scale by infiniteTransition.animateFloat(
+            initialValue = 0.88f,
+            targetValue = 1.12f,
+            animationSpec = infiniteRepeatable(animation = tween(durationMillis = 1900, easing = IslandMotion.EmphasizedStandard), repeatMode = RepeatMode.Reverse),
+            label = "islandBreatheScale"
+        )
+        scale
+    } else {
+        1f
+    }
 
     val isExpandedMedia = islandState == IslandState.EXPANDED && event is IslandEvent.MediaPlayback
-    val strokeColor = parseColorSafe(if (animatedHighlight) highlightColorHex else outlineColorHex)
+    val strokeColor = remember(animatedHighlight, highlightColorHex, outlineColorHex) {
+        parseColorSafe(if (animatedHighlight) highlightColorHex else outlineColorHex)
+    }
     val showStroke = !isExpandedMedia && (outlineEnabled || animatedHighlight || islandState == IslandState.EXPANDED)
     val strokeDp = if (islandState == IslandState.EXPANDED && !outlineEnabled && !animatedHighlight) 1.dp else outlineThicknessDp.coerceAtLeast(1).dp
     val surfaceColor = when {
-        isExpandedMedia -> Color.Transparent
+        isExpandedMedia -> Color.Black.copy(alpha = 0.55f)
         islandState == IslandState.EXPANDED -> Color(0xF40B0E14)
         else -> Color.Black
     }
 
-    val shape = RoundedCornerShape(animatedCorner)
-    var cumulativeDx by remember { mutableFloatStateOf(0f) }
-    var cumulativeDy by remember { mutableFloatStateOf(0f) }
-
     val triggerHapticFeedback: (HapticKind) -> Unit = { kind ->
-        if (hapticFeedbackEnabled) {
+        if (currentHapticsEnabled) {
             if (kind == HapticKind.LONG_PRESS) {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             }
@@ -292,20 +305,21 @@ fun IslandPillView(
         }
     }
 
+    // Key gestures on state + stable contentIdentity (NOT raw event) so progress ticks never cancel gestures
     val capsuleTapModifier = if (islandState != IslandState.EXPANDED) {
-        Modifier.pointerInput(islandState, event, singleTapAction, doubleTapAction, longPressAction, hapticFeedbackEnabled) {
+        Modifier.pointerInput(islandState, eventKey) {
             detectTapGestures(
                 onTap = {
                     triggerHapticFeedback(HapticKind.CLICK)
-                    onExecuteAction(singleTapAction)
+                    onExecuteAction(currentSingleTap)
                 },
                 onDoubleTap = {
                     triggerHapticFeedback(HapticKind.DOUBLE_CLICK)
-                    onExecuteAction(doubleTapAction)
+                    onExecuteAction(currentDoubleTap)
                 },
                 onLongPress = {
                     triggerHapticFeedback(HapticKind.LONG_PRESS)
-                    onExecuteAction(longPressAction)
+                    onExecuteAction(currentLongPress)
                 }
             )
         }
@@ -313,7 +327,10 @@ fun IslandPillView(
         Modifier
     }
 
-    val swipeModifier = Modifier.pointerInput(islandState, event, swipeUpToDismiss, swipeHorizontalSwitch, hapticFeedbackEnabled) {
+    var cumulativeDx by remember { mutableFloatStateOf(0f) }
+    var cumulativeDy by remember { mutableFloatStateOf(0f) }
+
+    val swipeModifier = Modifier.pointerInput(islandState, eventKey) {
         detectDragGestures(
             onDragStart = {
                 cumulativeDx = 0f
@@ -324,6 +341,7 @@ fun IslandPillView(
                 cumulativeDy += dragAmount.y
             },
             onDragEnd = {
+                val activeEvent = currentEvent
                 val absX = abs(cumulativeDx)
                 val absY = abs(cumulativeDy)
                 if (absY >= absX) {
@@ -331,16 +349,16 @@ fun IslandPillView(
                         if (islandState == IslandState.EXPANDED) {
                             triggerHapticFeedback(HapticKind.CLICK)
                             showInlineReply = false
-                            onStateChange(if (event != IslandEvent.Idle) IslandState.COMPACT else IslandState.IDLE)
-                        } else if (swipeUpToDismiss && event != IslandEvent.Idle) {
+                            onStateChange(if (activeEvent != IslandEvent.Idle) IslandState.COMPACT else IslandState.IDLE)
+                        } else if (currentSwipeUp && activeEvent != IslandEvent.Idle) {
                             triggerHapticFeedback(HapticKind.CLICK)
-                            onDismissEvent(event)
+                            onDismissEvent(activeEvent)
                         }
-                    } else if (cumulativeDy > 40f && islandState == IslandState.COMPACT && event != IslandEvent.Idle) {
+                    } else if (cumulativeDy > 40f && islandState == IslandState.COMPACT && activeEvent != IslandEvent.Idle) {
                         triggerHapticFeedback(HapticKind.CLICK)
                         onStateChange(IslandState.EXPANDED)
                     }
-                } else if (swipeHorizontalSwitch && absX > 48f && islandState != IslandState.EXPANDED) {
+                } else if (currentSwipeHorizontal && absX > 48f && islandState != IslandState.EXPANDED) {
                     triggerHapticFeedback(HapticKind.CLICK)
                     onCycleActivity(if (cumulativeDx < 0f) +1 else -1)
                 }
@@ -350,19 +368,20 @@ fun IslandPillView(
 
     Box(
         modifier = modifier
-            .offset(y = animatedOffsetY)
-            .width(animatedWidth)
-            .animateContentSize(animationSpec = sizeSpringSpec)
-            .clip(shape)
+            .offset { IntOffset(0, animatedOffsetYState.value.roundToPx()) }
+            .graphicsLayer {
+                shape = RoundedCornerShape(animatedCornerState.value)
+                clip = true
+            }
             .background(surfaceColor)
             .drawWithContent {
                 drawContent()
                 if (showStroke) {
                     val strokePx = strokeDp.toPx()
                     val half = strokePx / 2f
-                    val radiusPx = animatedCorner.toPx()
+                    val radiusPx = animatedCornerState.value.toPx()
                     val corner = CornerRadius(radiusPx, radiusPx)
-                    if (animatedHighlight && islandState != IslandState.EXPANDED) {
+                    if (shouldRunHighlight) {
                         rotate(degrees = highlightAngle, pivot = center) {
                             drawRoundRect(
                                 brush = Brush.sweepGradient(
@@ -396,17 +415,23 @@ fun IslandPillView(
                 }
             }
             .then(swipeModifier)
-            .then(capsuleTapModifier)
+            .then(capsuleTapModifier),
+        contentAlignment = Alignment.TopCenter
     ) {
+        // Stable contentKey prevents crossfade/ghosting during live progress, timer, or track updates
         AnimatedContent(
-            targetState = Pair(islandState, event),
+            targetState = islandState to event,
+            contentKey = { (state, ev) -> "${state.name}:${ev.contentIdentity()}" },
+            contentAlignment = Alignment.TopCenter,
             transitionSpec = {
-                (scaleIn(initialScale = 0.88f, animationSpec = contentPopSpring) +
-                    fadeIn(tween(180, easing = IslandMotion.EmphasizedDecelerate)))
+                (scaleIn(initialScale = 0.90f, animationSpec = contentPopSpring) +
+                    fadeIn(tween(durationMillis = 130, delayMillis = 55, easing = IslandMotion.EmphasizedDecelerate)))
                     .togetherWith(
-                        fadeOut(tween(110, easing = IslandMotion.EmphasizedAccelerate)) +
-                            scaleOut(targetScale = 0.92f, animationSpec = tween(110))
-                    )
+                        fadeOut(tween(durationMillis = 55, easing = IslandMotion.EmphasizedAccelerate))
+                    ) using SizeTransform(
+                    clip = false,
+                    sizeAnimationSpec = { _, _ -> sizeSpringSpec }
+                )
             },
             label = "islandStateContent"
         ) { (state, activeEvent) ->
@@ -414,14 +439,13 @@ fun IslandPillView(
                 IslandState.IDLE -> {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(animatedPillHeight)
+                            .size(width = idleWidthDp.dp, height = idleHeightDp.dp)
                             .alpha(contentAlpha),
                         contentAlignment = Alignment.Center
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(9.dp)
+                                .size(8.dp)
                                 .graphicsLayer {
                                     scaleX = breatheScale
                                     scaleY = breatheScale
@@ -435,86 +459,113 @@ fun IslandPillView(
                 IslandState.COMPACT -> {
                     CompactSplitPill(
                         event = activeEvent,
-                        heightDp = animatedPillHeight,
+                        heightDp = compactHeightDp,
                         contentAlpha = contentAlpha,
                         activeActivityCount = activeActivityCount,
                         activeActivityIndex = activeActivityIndex,
-                        breatheScale = breatheScale
+                        breatheScale = breatheScale,
+                        isActive = isActive
                     )
                 }
 
                 IslandState.EXPANDED -> {
-                    if (activeEvent is IslandEvent.MediaPlayback) {
-                        ExpandedMediaPlayerCard(
-                            title = activeEvent.title,
-                            artist = activeEvent.artist.ifBlank { activeEvent.packageName },
-                            albumArt = activeEvent.albumArt,
-                            isPlaying = activeEvent.isPlaying,
-                            positionMs = activeEvent.positionMs,
-                            durationMs = activeEvent.durationMs,
-                            updatedAtElapsedMs = activeEvent.updatedAtElapsedMs,
-                            playbackSpeed = activeEvent.playbackSpeed,
-                            cornerRadiusDp = expandedCornerRadiusDp.coerceIn(16, 48).dp,
-                            onPlayPause = {
-                                triggerHapticFeedback(HapticKind.CLICK)
-                                onMediaPlayPause()
-                            },
-                            onPrevious = {
-                                triggerHapticFeedback(HapticKind.CLICK)
-                                onMediaPrevious()
-                            },
-                            onNext = {
-                                triggerHapticFeedback(HapticKind.CLICK)
-                                onMediaNext()
-                            },
-                            onSeekTo = onMediaSeekTo,
-                            onOpenSourceOrOutput = {
-                                triggerHapticFeedback(HapticKind.CLICK)
-                                if (!openAudioOutputSwitcher(context)) {
+                    val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
+                    val expandedWidthDp = (screenWidthDp * 0.92f).coerceAtMost(380.dp)
+                    Box(
+                        modifier = Modifier
+                            .width(expandedWidthDp)
+                            .wrapContentHeight()
+                    ) {
+                        if (activeEvent is IslandEvent.MediaPlayback) {
+                            ExpandedMediaPlayerCard(
+                                title = activeEvent.title,
+                                artist = activeEvent.artist.ifBlank { activeEvent.packageName },
+                                albumArt = activeEvent.albumArt,
+                                isPlaying = activeEvent.isPlaying,
+                                positionMs = activeEvent.positionMs,
+                                durationMs = activeEvent.durationMs,
+                                updatedAtElapsedMs = activeEvent.updatedAtElapsedMs,
+                                playbackSpeed = activeEvent.playbackSpeed,
+                                cornerRadiusDp = clampedExpandedCorner,
+                                isScreenOn = isActive,
+                                onPlayPause = {
+                                    triggerHapticFeedback(HapticKind.CLICK)
+                                    onMediaPlayPause()
+                                },
+                                onPrevious = {
+                                    triggerHapticFeedback(HapticKind.CLICK)
+                                    onMediaPrevious()
+                                },
+                                onNext = {
+                                    triggerHapticFeedback(HapticKind.CLICK)
+                                    onMediaNext()
+                                },
+                                onSeekTo = onMediaSeekTo,
+                                onOpenSourceOrOutput = {
+                                    triggerHapticFeedback(HapticKind.CLICK)
+                                    if (!openAudioOutputSwitcher(context)) {
+                                        onOpenEventApp(activeEvent)
+                                    }
+                                },
+                                onHeaderClick = {
+                                    triggerHapticFeedback(HapticKind.CLICK)
                                     onOpenEventApp(activeEvent)
                                 }
-                            },
-                            onHeaderClick = {
-                                triggerHapticFeedback(HapticKind.CLICK)
-                                onOpenEventApp(activeEvent)
-                            }
-                        )
-                    } else {
-                        ExpandedOtherEventCard(
-                            event = activeEvent,
-                            showInlineReply = showInlineReply,
-                            onToggleInlineReply = { showInlineReply = !showInlineReply },
-                            onSendReply = { replyAction, text ->
-                                val sent = IslandEventBus.sendInlineReply(context, replyAction, text)
-                                Toast.makeText(
-                                    context,
-                                    if (sent) "Reply sent" else "Unable to send reply",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                                if (sent) {
+                            )
+                        } else {
+                            ExpandedOtherEventCard(
+                                event = activeEvent,
+                                isActive = isActive,
+                                showInlineReply = showInlineReply,
+                                onToggleInlineReply = { showInlineReply = !showInlineReply },
+                                onSendReply = { replyAction, text ->
+                                    val sent = IslandEventBus.sendInlineReply(context, replyAction, text)
+                                    Toast.makeText(
+                                        context,
+                                        if (sent) "Reply sent" else "Unable to send reply",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    if (sent) {
+                                        showInlineReply = false
+                                        onStateChange(IslandState.COMPACT)
+                                    }
+                                },
+                                onCollapse = {
                                     showInlineReply = false
-                                    onStateChange(IslandState.COMPACT)
-                                }
-                            },
-                            onCollapse = {
-                                showInlineReply = false
-                                onStateChange(if (activeEvent != IslandEvent.Idle) IslandState.COMPACT else IslandState.IDLE)
-                            },
-                            onOpenApp = {
-                                showInlineReply = false
-                                onOpenEventApp(activeEvent)
-                            },
-                            onDismiss = {
-                                showInlineReply = false
-                                onDismissEvent(activeEvent)
-                            },
-                            onHapticClick = { triggerHapticFeedback(HapticKind.CLICK) }
-                        )
+                                    onStateChange(if (activeEvent != IslandEvent.Idle) IslandState.COMPACT else IslandState.IDLE)
+                                },
+                                onOpenApp = {
+                                    showInlineReply = false
+                                    onOpenEventApp(activeEvent)
+                                },
+                                onDismiss = {
+                                    showInlineReply = false
+                                    onDismissEvent(activeEvent)
+                                },
+                                onHapticClick = { triggerHapticFeedback(HapticKind.CLICK) }
+                            )
+                        }
                     }
                 }
             }
         }
     }
+}
+
+private fun IslandEvent.contentIdentity(): String = when (this) {
+    IslandEvent.Idle -> "idle"
+    is IslandEvent.MediaPlayback -> "media:$packageName"
+    is IslandEvent.Notification -> "notif:$key"
+    is IslandEvent.OngoingTimer -> "timer:$key"
+    is IslandEvent.Download -> "download:$key"
+    is IslandEvent.Charging -> "charging"
+    is IslandEvent.Bluetooth -> "bt:$connected:$deviceName"
+    is IslandEvent.Call -> "call:$key"
+    is IslandEvent.ScreenRecording -> "rec:$key"
+    is IslandEvent.Hotspot -> "hotspot:$key"
+    is IslandEvent.Navigation -> "nav:$key"
+    is IslandEvent.SystemFeedback -> "feedback:${kind.name}"
+    is IslandEvent.Unlocked -> "unlocked"
 }
 
 @Composable
@@ -524,17 +575,36 @@ private fun CompactSplitPill(
     contentAlpha: Float,
     activeActivityCount: Int,
     activeActivityIndex: Int,
-    breatheScale: Float
+    breatheScale: Float,
+    isActive: Boolean
 ) {
+    val compactMinWidth = when (event) {
+        is IslandEvent.MediaPlayback -> 172.dp
+        is IslandEvent.Notification -> 168.dp
+        is IslandEvent.OngoingTimer -> 164.dp
+        is IslandEvent.Download -> 164.dp
+        is IslandEvent.Charging -> 164.dp
+        is IslandEvent.Bluetooth -> 168.dp
+        is IslandEvent.Call -> 176.dp
+        is IslandEvent.ScreenRecording -> 160.dp
+        is IslandEvent.Hotspot -> 160.dp
+        is IslandEvent.Navigation -> 172.dp
+        is IslandEvent.SystemFeedback -> 176.dp
+        is IslandEvent.Unlocked -> 160.dp
+        IslandEvent.Idle -> 44.dp
+    }
+
     Box(
         modifier = Modifier
-            .fillMaxWidth()
+            .wrapContentWidth(unbounded = false)
+            .widthIn(min = compactMinWidth, max = 260.dp)
             .height(heightDp)
-            .alpha(contentAlpha)
+            .alpha(contentAlpha),
+        contentAlignment = Alignment.Center
     ) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
+                .widthIn(min = compactMinWidth, max = 260.dp)
                 .height(heightDp)
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -558,8 +628,8 @@ private fun CompactSplitPill(
                                 .background(Brush.linearGradient(listOf(IslandTokens.ProIconStart, IslandTokens.ProIconEnd)))
                         )
                     }
-                    Spacer(modifier = Modifier.weight(1f))
-                    LiveEqualizerBars(isPlaying = event.isPlaying, color = IslandTokens.AccentBluePrimary)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    LiveEqualizerBars(animate = isActive && event.isPlaying, color = IslandTokens.AccentBluePrimary)
                 }
 
                 is IslandEvent.Notification -> {
@@ -579,22 +649,22 @@ private fun CompactSplitPill(
                             Icon(Icons.Rounded.Notifications, null, tint = IslandTokens.AccentBluePrimary, modifier = Modifier.size(13.dp))
                         }
                     }
-                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.width(12.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(IslandTokens.AccentBluePrimary))
                         Box(
                             modifier = Modifier.size(20.dp).clip(CircleShape).background(Color(0xFF1F2A3A)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(event.senderInitial, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text(event.senderInitial, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                     }
                 }
 
                 is IslandEvent.OngoingTimer -> {
                     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-                    LaunchedEffect(event.key, event.isPaused) {
-                        while (!event.isPaused) {
+                    LaunchedEffect(event.key, event.isPaused, isActive) {
+                        while (!event.isPaused && isActive) {
                             nowMs = System.currentTimeMillis()
                             delay(500L)
                         }
@@ -604,18 +674,20 @@ private fun CompactSplitPill(
                     } else {
                         ((nowMs - event.baseEpochMs) / 1000L).coerceAtLeast(0L)
                     }
+                    val formatted = remember(sec) { formatTimerCompact(sec) }
                     MiniProgressRing(
                         progress = (sec % 60L) / 60f,
                         color = IslandTokens.StatusAmber,
                         modifier = Modifier.size(19.dp)
                     )
-                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.width(12.dp))
                     Text(
-                        text = formatTimerCompact(sec),
+                        text = formatted,
                         color = IslandTokens.StatusAmber,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1
                     )
                 }
 
@@ -626,40 +698,43 @@ private fun CompactSplitPill(
                         color = IslandTokens.AccentBluePrimary,
                         modifier = Modifier.size(19.dp)
                     )
-                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.width(12.dp))
                     Text(
                         text = if (event.indeterminate) "•••" else "$pct%",
                         color = IslandTokens.AccentBluePrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1
                     )
                 }
 
                 is IslandEvent.Charging -> {
                     val accent = if (event.isFastCharge) Color(0xFF60A5FA) else IslandTokens.StatusGreen
                     Icon(Icons.Rounded.Bolt, null, tint = accent, modifier = Modifier.size(19.dp))
-                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.width(12.dp))
                     Text(
                         text = "${event.batteryPercent}%",
                         color = accent,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1
                     )
                 }
 
                 is IslandEvent.Bluetooth -> {
                     val color = if (event.connected) IslandTokens.AccentBluePrimary else IslandTokens.StatusRed
                     Icon(Icons.Rounded.Bluetooth, null, tint = color, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.width(12.dp))
                     if (event.batteryPercent != null && event.connected) {
                         Text(
                             text = "${event.batteryPercent}%",
                             color = color,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1
                         )
                     } else {
                         Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(color))
@@ -668,19 +743,20 @@ private fun CompactSplitPill(
 
                 is IslandEvent.Call -> {
                     Icon(Icons.Rounded.Call, null, tint = IslandTokens.StatusGreen, modifier = Modifier.size(17.dp))
-                    Spacer(modifier = Modifier.weight(1f))
-                    LiveEqualizerBars(isPlaying = true, color = IslandTokens.StatusGreen)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    LiveEqualizerBars(animate = isActive, color = IslandTokens.StatusGreen)
                 }
 
                 is IslandEvent.ScreenRecording -> {
                     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-                    LaunchedEffect(event.key) {
-                        while (true) {
+                    LaunchedEffect(event.key, isActive) {
+                        while (isActive) {
                             nowMs = System.currentTimeMillis()
                             delay(500L)
                         }
                     }
                     val elapsedSec = ((nowMs - event.startEpochMs) / 1000L).coerceAtLeast(0L)
+                    val formatted = remember(elapsedSec) { formatTimerCompact(elapsedSec) }
                     Box(
                         modifier = Modifier
                             .size(11.dp)
@@ -691,32 +767,34 @@ private fun CompactSplitPill(
                             .clip(CircleShape)
                             .background(IslandTokens.StatusRed)
                     )
-                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.width(12.dp))
                     Text(
-                        text = formatTimerCompact(elapsedSec),
+                        text = formatted,
                         color = IslandTokens.StatusRed,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1
                     )
                 }
 
                 is IslandEvent.Hotspot -> {
                     Icon(Icons.Rounded.WifiTethering, null, tint = Color(0xFF38BDF8), modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.weight(1f))
-                    Text("On", color = Color(0xFF38BDF8), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text("On", color = Color(0xFF38BDF8), fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 }
 
                 is IslandEvent.Navigation -> {
                     Icon(navIcon(event.direction), null, tint = IslandTokens.StatusGreen, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.width(12.dp))
                     Text(
                         text = event.distanceText,
                         color = Color.White,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 120.dp)
                     )
                 }
 
@@ -727,7 +805,7 @@ private fun CompactSplitPill(
                     if (event.levelPercent != null) {
                         Box(
                             modifier = Modifier
-                                .weight(1f)
+                                .width(72.dp)
                                 .height(5.dp)
                                 .clip(RoundedCornerShape(50))
                                 .background(Color.White.copy(alpha = 0.22f))
@@ -740,10 +818,24 @@ private fun CompactSplitPill(
                             )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("${event.levelPercent}%", color = tint, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                        Text(
+                            text = "${event.levelPercent}%",
+                            color = tint,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1
+                        )
                     } else {
-                        Spacer(modifier = Modifier.weight(1f))
-                        Text(event.label, color = tint, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = event.label,
+                            color = tint,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
 
@@ -778,6 +870,7 @@ private fun CompactSplitPill(
 @Composable
 private fun ExpandedOtherEventCard(
     event: IslandEvent,
+    isActive: Boolean,
     showInlineReply: Boolean,
     onToggleInlineReply: () -> Unit,
     onSendReply: (RemoteInputReplyAction, String) -> Unit,
@@ -786,12 +879,11 @@ private fun ExpandedOtherEventCard(
     onDismiss: () -> Unit,
     onHapticClick: () -> Unit
 ) {
-    val context = LocalContext.current
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 16.dp)
+            .wrapContentHeight()
+            .padding(18.dp)
     ) {
         when (event) {
             is IslandEvent.Notification -> {
@@ -808,8 +900,8 @@ private fun ExpandedOtherEventCard(
 
             is IslandEvent.OngoingTimer -> {
                 var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-                LaunchedEffect(event.key, event.isPaused) {
-                    while (!event.isPaused) {
+                LaunchedEffect(event.key, event.isPaused, isActive) {
+                    while (!event.isPaused && isActive) {
                         nowMs = System.currentTimeMillis()
                         delay(500L)
                     }
@@ -819,6 +911,7 @@ private fun ExpandedOtherEventCard(
                 } else {
                     ((nowMs - event.baseEpochMs) / 1000L).coerceAtLeast(0L)
                 }
+                val formatted = remember(sec) { formatTimerCompact(sec) }
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier.size(48.dp).clip(CircleShape).background(Color(0xFF2B2210)),
@@ -828,13 +921,14 @@ private fun ExpandedOtherEventCard(
                     }
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(event.title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text(event.title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            text = formatTimerCompact(sec),
+                            text = formatted,
                             color = IslandTokens.StatusAmber,
                             fontSize = 28.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            fontFamily = FontFamily.Monospace
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1
                         )
                     }
                     CloseIconButton(onCollapse)
@@ -915,13 +1009,20 @@ private fun ExpandedOtherEventCard(
             }
 
             is IslandEvent.Call -> {
-                val infiniteTransition = rememberInfiniteTransition(label = "callPulse")
-                val pulse by infiniteTransition.animateFloat(
-                    initialValue = 0.92f,
-                    targetValue = 1.08f,
-                    animationSpec = infiniteRepeatable(animation = tween(750), repeatMode = RepeatMode.Reverse),
-                    label = "callBtnPulse"
-                )
+                val shouldPulse = isActive && event.isIncoming && event.answerAction != null
+                val pulse = if (shouldPulse) {
+                    val infiniteTransition = rememberInfiniteTransition(label = "callPulse")
+                    val animatedPulse by infiniteTransition.animateFloat(
+                        initialValue = 0.94f,
+                        targetValue = 1.06f,
+                        animationSpec = infiniteRepeatable(animation = tween(750), repeatMode = RepeatMode.Reverse),
+                        label = "callBtnPulse"
+                    )
+                    animatedPulse
+                } else {
+                    1f
+                }
+
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     val bmp = event.icon
                     if (bmp != null && !bmp.isRecycled) {
@@ -934,11 +1035,11 @@ private fun ExpandedOtherEventCard(
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(event.callerName, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(event.statusText, color = IslandTokens.StatusGreen, fontSize = 13.sp)
+                        Text(event.statusText, color = IslandTokens.StatusGreen, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     CloseIconButton(onCollapse)
                 }
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     val declineAction = event.declineAction
                     Surface(
@@ -960,7 +1061,7 @@ private fun ExpandedOtherEventCard(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
                             Icon(Icons.Rounded.CallEnd, null, tint = Color.White, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(declineAction?.title ?: "Decline", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text(declineAction?.title ?: "Decline", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1)
                         }
                     }
                     val answerAction = event.answerAction
@@ -981,7 +1082,7 @@ private fun ExpandedOtherEventCard(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
                                 Icon(Icons.Rounded.Call, null, tint = Color.White, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(answerAction.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                Text(answerAction.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1)
                             }
                         }
                     } else {
@@ -992,16 +1093,16 @@ private fun ExpandedOtherEventCard(
 
             is IslandEvent.Charging -> {
                 val accent = if (event.isFastCharge) Color(0xFF60A5FA) else IslandTokens.StatusGreen
-                val wattageStr = event.wattageWatts?.let { w ->
-                    if (w >= 1f) "%.0fW".format(w) else null
+                val subtitleParts = remember(event.isFastCharge, event.wattageWatts, event.timeRemainingMinutes) {
+                    val wattageStr = event.wattageWatts?.let { w -> if (w >= 1f) "%.0fW".format(w) else null }
+                    buildList {
+                        if (event.isFastCharge) add("Fast charging") else add("Charging")
+                        if (wattageStr != null) add(wattageStr)
+                        event.timeRemainingMinutes?.let { mins ->
+                            if (mins > 0) add(if (mins >= 60) "${mins / 60}h ${mins % 60}m left" else "${mins}m left")
+                        }
+                    }.joinToString(" • ")
                 }
-                val subtitleParts = buildList {
-                    if (event.isFastCharge) add("Fast charging") else add("Charging")
-                    if (wattageStr != null) add(wattageStr)
-                    event.timeRemainingMinutes?.let { mins ->
-                        if (mins > 0) add(if (mins >= 60) "${mins / 60}h ${mins % 60}m left" else "${mins}m left")
-                    }
-                }.joinToString(" • ")
 
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Box(
@@ -1012,8 +1113,8 @@ private fun ExpandedOtherEventCard(
                     }
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("${event.batteryPercent}%", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
-                        Text(subtitleParts, color = accent, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("${event.batteryPercent}%", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                        Text(subtitleParts, color = accent, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     CloseIconButton(onCollapse)
                 }
@@ -1031,10 +1132,12 @@ private fun ExpandedOtherEventCard(
 
             is IslandEvent.Bluetooth -> {
                 val accent = if (event.connected) IslandTokens.AccentBluePrimary else IslandTokens.StatusRed
-                val detail = buildString {
-                    append(if (event.connected) "Connected" else "Disconnected")
-                    if (event.batteryPercent != null && event.connected) {
-                        append(" • Battery ${event.batteryPercent}%")
+                val detail = remember(event.connected, event.batteryPercent) {
+                    buildString {
+                        append(if (event.connected) "Connected" else "Disconnected")
+                        if (event.batteryPercent != null && event.connected) {
+                            append(" • Battery ${event.batteryPercent}%")
+                        }
                     }
                 }
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1044,7 +1147,7 @@ private fun ExpandedOtherEventCard(
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(event.deviceName, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(detail, color = accent, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(detail, color = accent, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     CloseIconButton(onCollapse)
                 }
@@ -1052,21 +1155,22 @@ private fun ExpandedOtherEventCard(
 
             is IslandEvent.ScreenRecording -> {
                 var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-                LaunchedEffect(event.key) {
-                    while (true) {
+                LaunchedEffect(event.key, isActive) {
+                    while (isActive) {
                         nowMs = System.currentTimeMillis()
                         delay(500L)
                     }
                 }
                 val sec = ((nowMs - event.startEpochMs) / 1000L).coerceAtLeast(0L)
+                val formatted = remember(sec) { formatTimerCompact(sec) }
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Box(modifier = Modifier.size(46.dp).clip(CircleShape).background(IslandTokens.StatusRedBg), contentAlignment = Alignment.Center) {
                         Box(modifier = Modifier.size(16.dp).clip(CircleShape).background(IslandTokens.StatusRed))
                     }
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(event.title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        Text(formatTimerCompact(sec), color = IslandTokens.StatusRed, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                        Text(event.title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(formatted, color = IslandTokens.StatusRed, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1)
                     }
                     CloseIconButton(onCollapse)
                 }
@@ -1094,12 +1198,12 @@ private fun ExpandedOtherEventCard(
                     }
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(event.title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text(event.title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(event.detailText, color = Color(0xFF38BDF8), fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     CloseIconButton(onCollapse)
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(14.dp))
                 ActionPill(
                     label = "Manage Hotspot",
                     icon = Icons.AutoMirrored.Rounded.OpenInNew,
@@ -1116,7 +1220,7 @@ private fun ExpandedOtherEventCard(
                     }
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(event.distanceText, color = IslandTokens.StatusGreen, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                        Text(event.distanceText, color = IslandTokens.StatusGreen, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                         Text(event.instruction, color = Color.White, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         if (event.etaText.isNotBlank() && event.etaText != event.instruction) {
                             Text(event.etaText, color = Color(0xFF9CA3AF), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1148,14 +1252,14 @@ private fun ExpandedOtherEventCard(
                         Icon(icon, null, tint = tint)
                     }
                     Spacer(modifier = Modifier.width(14.dp))
-                    Text(event.label, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text(event.label, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     CloseIconButton(onCollapse)
                 }
             }
 
             else -> {
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Expressive Island", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text("Expressive Island", color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
                     CloseIconButton(onCollapse)
                 }
             }
@@ -1241,7 +1345,7 @@ private fun ExpandedNotificationCard(
                 Icon(Icons.AutoMirrored.Rounded.Send, "Send reply", tint = IslandTokens.AccentBlueDarkText, modifier = Modifier.size(18.dp))
             }
         }
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(14.dp))
     }
 
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1283,18 +1387,39 @@ private fun CloseIconButton(onClick: () -> Unit) {
 }
 
 @Composable
-private fun LiveEqualizerBars(isPlaying: Boolean, color: Color) {
-    val infiniteTransition = rememberInfiniteTransition(label = "eqBars")
-    val phase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(animation = tween(1200, easing = LinearEasing), repeatMode = RepeatMode.Restart),
-        label = "eqPhase"
-    )
+private fun LiveEqualizerBars(animate: Boolean, color: Color) {
+    val phase = if (animate) {
+        val infiniteTransition = rememberInfiniteTransition(label = "eqBars")
+        val animatedPhase by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * PI).toFloat(),
+            animationSpec = infiniteRepeatable(animation = tween(1200, easing = LinearEasing), repeatMode = RepeatMode.Restart),
+            label = "eqPhase"
+        )
+        animatedPhase
+    } else {
+        0f
+    }
+    val offsets = remember { listOf(0f, 1.3f, 2.6f, 3.9f) }
+    val barShape = remember { RoundedCornerShape(50) }
+
+    // Fixed height + graphicsLayer scaleY prevents measure/layout thrash every frame
     Row(horizontalArrangement = Arrangement.spacedBy(2.5.dp), verticalAlignment = Alignment.CenterVertically) {
-        listOf(0f, 1.3f, 2.6f, 3.9f).forEach { offset ->
-            val h = if (isPlaying) 5.dp + 12.dp * (sin(phase + offset) * 0.5f + 0.5f) else 4.dp
-            Box(modifier = Modifier.width(2.8.dp).height(h).clip(RoundedCornerShape(50)).background(color))
+        offsets.forEach { offset ->
+            Box(
+                modifier = Modifier
+                    .width(2.8.dp)
+                    .height(16.dp)
+                    .graphicsLayer {
+                        scaleY = if (animate) {
+                            (0.28f + 0.72f * (sin(phase + offset) * 0.5f + 0.5f)).coerceIn(0.25f, 1f)
+                        } else {
+                            0.28f
+                        }
+                    }
+                    .clip(barShape)
+                    .background(color)
+            )
         }
     }
 }
@@ -1304,7 +1429,13 @@ private fun MiniProgressRing(progress: Float, color: Color, modifier: Modifier =
     Canvas(modifier = modifier) {
         val strokePx = 2.2.dp.toPx()
         drawCircle(color = color.copy(alpha = 0.25f), style = Stroke(width = strokePx))
-        drawArc(color = color, startAngle = -90f, sweepAngle = 360f * progress.coerceIn(0f, 1f), useCenter = false, style = Stroke(width = strokePx, cap = StrokeCap.Round))
+        drawArc(
+            color = color,
+            startAngle = -90f,
+            sweepAngle = 360f * progress.coerceIn(0f, 1f),
+            useCenter = false,
+            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+        )
     }
 }
 
@@ -1312,20 +1443,26 @@ private fun MiniProgressRing(progress: Float, color: Color, modifier: Modifier =
 private fun CompactUnlockContent() {
     val shackleOpen = remember { Animatable(0f) }
     val checkProgress = remember { Animatable(0f) }
+    val shacklePath = remember { Path() }
+    val checkPath = remember { Path() }
+
     LaunchedEffect(Unit) {
         shackleOpen.animateTo(1f, spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMediumLow))
         checkProgress.animateTo(1f, tween(340, easing = IslandMotion.EmphasizedDecelerate))
     }
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(
+        modifier = Modifier.width(120.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
         Canvas(modifier = Modifier.size(18.dp)) {
             val w = size.width; val h = size.height
             val shift = -w * 0.14f * shackleOpen.value
-            val p = Path().apply {
-                moveTo(w * 0.28f + shift, h * 0.48f)
-                lineTo(w * 0.28f + shift, h * 0.30f)
-                cubicTo(w * 0.28f + shift, h * 0.08f, w * 0.72f + shift, h * 0.08f, w * 0.72f + shift, h * 0.30f)
-            }
-            drawPath(p, color = Color.White, style = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round))
+            shacklePath.reset()
+            shacklePath.moveTo(w * 0.28f + shift, h * 0.48f)
+            shacklePath.lineTo(w * 0.28f + shift, h * 0.30f)
+            shacklePath.cubicTo(w * 0.28f + shift, h * 0.08f, w * 0.72f + shift, h * 0.08f, w * 0.72f + shift, h * 0.30f)
+            drawPath(shacklePath, color = Color.White, style = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round))
             drawRoundRect(Color.White, Offset(w * 0.20f, h * 0.46f), Size(w * 0.60f, h * 0.44f), CornerRadius(w * 0.12f, w * 0.12f))
         }
         Canvas(modifier = Modifier.size(22.dp)) {
@@ -1338,12 +1475,11 @@ private fun CompactUnlockContent() {
                 val sx = w * 0.28f; val sy = h * 0.52f
                 val mx = w * 0.44f; val my = h * 0.68f
                 val ex = w * 0.73f; val ey = h * 0.34f
-                val path = Path().apply {
-                    moveTo(sx, sy)
-                    lineTo(sx + (mx - sx) * f, sy + (my - sy) * f)
-                    if (s > 0f) lineTo(mx + (ex - mx) * s, my + (ey - my) * s)
-                }
-                drawPath(path, IslandTokens.AccentBluePrimary, style = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                checkPath.reset()
+                checkPath.moveTo(sx, sy)
+                checkPath.lineTo(sx + (mx - sx) * f, sy + (my - sy) * f)
+                if (s > 0f) checkPath.lineTo(mx + (ex - mx) * s, my + (ey - my) * s)
+                drawPath(checkPath, IslandTokens.AccentBluePrimary, style = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
         }
     }

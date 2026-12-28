@@ -16,6 +16,7 @@ import android.media.AudioManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.service.quicksettings.TileService
@@ -74,31 +75,54 @@ private class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner, V
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val savedStateController = SavedStateRegistryController.create(this)
     private val store = ViewModelStore()
+    private var created = false
+    private var destroyed = false
 
     override val lifecycle: Lifecycle get() = lifecycleRegistry
     override val savedStateRegistry: SavedStateRegistry get() = savedStateController.savedStateRegistry
     override val viewModelStore: ViewModelStore get() = store
 
-    fun start() {
+    fun start(active: Boolean) {
+        if (destroyed || created) return
+        created = true
         savedStateController.performRestore(Bundle())
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        lifecycleRegistry.currentState = if (active) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
+    }
+
+    fun setActive(active: Boolean) {
+        if (!created || destroyed) return
+        val target = if (active) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
+        if (lifecycleRegistry.currentState != target) {
+            lifecycleRegistry.currentState = target
+        }
     }
 
     fun destroy() {
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        if (destroyed) return
+        destroyed = true
+        if (created) {
+            lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
+        }
         store.clear()
     }
 }
+
+private data class AppliedLayoutParams(
+    val width: Int,
+    val height: Int,
+    val x: Int,
+    val y: Int,
+    val flags: Int,
+    val windowType: Int,
+    val gravity: Int
+)
 
 class IslandAccessibilityService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var windowManager: WindowManager? = null
     private var keyguardManager: KeyguardManager? = null
+    private var powerManager: PowerManager? = null
     private var batteryManager: BatteryManager? = null
     private var audioManager: AudioManager? = null
     private var notificationManager: NotificationManager? = null
@@ -106,6 +130,8 @@ class IslandAccessibilityService : AccessibilityService() {
     private var composeOverlay: ComposeView? = null
     private var overlayLifecycleOwner: OverlayLifecycleOwner? = null
     private var currentWindowType: Int = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+    private var lastAppliedLayout: AppliedLayoutParams? = null
+    private var receiverRegistered = false
 
     // Observable Compose state driving IslandPillView directly
     private var uiSettings by mutableStateOf(IslandSettings())
@@ -117,6 +143,8 @@ class IslandAccessibilityService : AccessibilityService() {
     private var uiReplyFocused by mutableStateOf(false)
     private var uiActivityCount by mutableIntStateOf(0)
     private var uiActivityIndex by mutableIntStateOf(0)
+    private var uiScreenOn by mutableStateOf(true)
+    private var uiOverlayVisible by mutableStateOf(true)
 
     private var liveCalibration: LiveCalibrationOverride? = null
     private var masterOverride: Boolean? = null
@@ -139,18 +167,25 @@ class IslandAccessibilityService : AccessibilityService() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     isDeviceLocked = true
-                    setIslandStateInternal(IslandState.IDLE)
+                    uiScreenOn = false
+                    burnInJob?.cancel()
+                    transientClearJob?.cancel()
+                    setIslandStateInternal(IslandState.IDLE, immediateShrink = true)
                     updateOverlayVisibilityAndLayout()
                 }
                 Intent.ACTION_SCREEN_ON -> {
+                    uiScreenOn = true
                     isDeviceLocked = keyguardManager?.isKeyguardLocked == true
                     lastActivityElapsedMs = SystemClock.elapsedRealtime()
                     updateOverlayVisibilityAndLayout()
+                    startBurnInLoop()
                 }
                 Intent.ACTION_USER_PRESENT -> {
+                    uiScreenOn = true
                     isDeviceLocked = false
                     lastActivityElapsedMs = SystemClock.elapsedRealtime()
                     updateOverlayVisibilityAndLayout()
+                    startBurnInLoop()
                     emitTimedTransient(IslandEvent.Unlocked(), durationMs = 2_200L)
                 }
                 Intent.ACTION_BATTERY_CHANGED -> {
@@ -256,41 +291,46 @@ class IslandAccessibilityService : AccessibilityService() {
         _isConnected.value = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         batteryManager = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         isDeviceLocked = keyguardManager?.isKeyguardLocked == true
+        uiScreenOn = powerManager?.isInteractive != false
         lastRingerMode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
         lastDndFilter = notificationManager?.currentInterruptionFilter ?: NotificationManager.INTERRUPTION_FILTER_ALL
         lastMusicVolume = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
         launcherPackages = InstalledAppsLoader.getDefaultLauncherPackages(this)
         lastActivityElapsedMs = SystemClock.elapsedRealtime()
 
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_OFF)
-            addAction(Intent.ACTION_SCREEN_ON)
-            addAction(Intent.ACTION_USER_PRESENT)
-            addAction(Intent.ACTION_BATTERY_CHANGED)
-            addAction(Intent.ACTION_POWER_CONNECTED)
-            addAction(Intent.ACTION_POWER_DISCONNECTED)
-            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
-            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
-            addAction(ACTION_BT_BATTERY_LEVEL_CHANGED)
-            addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
-            addAction(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
-            addAction(ACTION_VOLUME_CHANGED)
-        }
-        val stickyBattery = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(systemEventsReceiver, filter, Context.RECEIVER_EXPORTED)
-        } else {
-            registerReceiver(systemEventsReceiver, filter)
-        }
-        if (stickyBattery != null) {
-            val level = stickyBattery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val scale = stickyBattery.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-            val pct = if (level >= 0) ((level * 100f) / scale).toInt() else 0
-            lastBatteryPlugged = stickyBattery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
-            IslandEventBus.updateBattery(pct, lastBatteryPlugged)
+        if (!receiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_BATTERY_CHANGED)
+                addAction(Intent.ACTION_POWER_CONNECTED)
+                addAction(Intent.ACTION_POWER_DISCONNECTED)
+                addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+                addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                addAction(ACTION_BT_BATTERY_LEVEL_CHANGED)
+                addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
+                addAction(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
+                addAction(ACTION_VOLUME_CHANGED)
+            }
+            val stickyBattery = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(systemEventsReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(systemEventsReceiver, filter)
+            }
+            receiverRegistered = true
+            if (stickyBattery != null) {
+                val level = stickyBattery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = stickyBattery.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+                val pct = if (level >= 0) ((level * 100f) / scale).toInt() else 0
+                lastBatteryPlugged = stickyBattery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+                IslandEventBus.updateBattery(pct, lastBatteryPlugged)
+            }
         }
 
         // Ignore initial sticky broadcasts for ringer/DND/volume feedback pills
@@ -326,7 +366,7 @@ class IslandAccessibilityService : AccessibilityService() {
                 masterOverride = override
                 if (override == false) {
                     uiReplyFocused = false
-                    setIslandStateInternal(IslandState.IDLE)
+                    setIslandStateInternal(IslandState.IDLE, immediateShrink = true)
                 }
                 updateOverlayVisibilityAndLayout()
             }
@@ -343,7 +383,7 @@ class IslandAccessibilityService : AccessibilityService() {
                     setIslandStateInternal(IslandState.IDLE)
                 } else {
                     lastActivityElapsedMs = SystemClock.elapsedRealtime()
-                    if (uiIslandState == IslandState.IDLE) {
+                    if (uiIslandState == IslandState.IDLE && uiScreenOn) {
                         setIslandStateInternal(IslandState.COMPACT)
                     }
                     if (renderEvent is IslandEvent.Notification && uiIslandState != IslandState.EXPANDED) {
@@ -361,7 +401,9 @@ class IslandAccessibilityService : AccessibilityService() {
             IslandEventBus.activeActivityIndex.collectLatest { uiActivityIndex = it }
         }
 
-        startBurnInLoop()
+        if (uiScreenOn) {
+            startBurnInLoop()
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -409,7 +451,10 @@ class IslandAccessibilityService : AccessibilityService() {
         burnInJob?.cancel()
         transientClearJob?.cancel()
         shrinkWindowJob?.cancel()
-        runCatching { unregisterReceiver(systemEventsReceiver) }
+        if (receiverRegistered) {
+            runCatching { unregisterReceiver(systemEventsReceiver) }
+            receiverRegistered = false
+        }
         removeOverlay()
         IslandEventBus.setOverlayAttached(false)
         _isConnected.value = false
@@ -471,6 +516,7 @@ class IslandAccessibilityService : AccessibilityService() {
     }
 
     private fun emitTimedTransient(event: IslandEvent, durationMs: Long) {
+        if (!uiScreenOn && event !is IslandEvent.Charging) return
         IslandEventBus.emitTransient(event)
         scheduleTransientClear(event, durationMs)
     }
@@ -487,8 +533,9 @@ class IslandAccessibilityService : AccessibilityService() {
 
     private fun startBurnInLoop() {
         burnInJob?.cancel()
+        if (!uiScreenOn) return
         burnInJob = serviceScope.launch {
-            while (isActive) {
+            while (isActive && uiScreenOn) {
                 val isIdle = uiEvent == IslandEvent.Idle && uiIslandState == IslandState.IDLE && liveCalibration == null
                 if (isIdle) {
                     val idleMillis = (SystemClock.elapsedRealtime() - lastActivityElapsedMs).coerceAtLeast(0L)
@@ -497,30 +544,38 @@ class IslandAccessibilityService : AccessibilityService() {
                         level = uiSettings.burnInLevel,
                         idleMillis = idleMillis
                     )
-                    uiContentAlpha = alpha.contentAlpha
-                    uiEffectAlpha = alpha.effectAlpha
+                    if (uiContentAlpha != alpha.contentAlpha) uiContentAlpha = alpha.contentAlpha
+                    if (uiEffectAlpha != alpha.effectAlpha) uiEffectAlpha = alpha.effectAlpha
                 } else {
-                    uiContentAlpha = 1f
-                    uiEffectAlpha = 1f
+                    if (uiContentAlpha != 1f) uiContentAlpha = 1f
+                    if (uiEffectAlpha != 1f) uiEffectAlpha = 1f
                 }
                 delay(1_000L)
             }
         }
     }
 
-    private fun setIslandStateInternal(newState: IslandState) {
+    private fun setIslandStateInternal(newState: IslandState, immediateShrink: Boolean = false) {
+        if (newState == uiIslandState && !immediateShrink) return
+
+        val wasExpanded = uiIslandState == IslandState.EXPANDED
         shrinkWindowJob?.cancel()
+
         if (newState == IslandState.EXPANDED) {
             uiIslandState = IslandState.EXPANDED
             updateOverlayLayout(forceExpandedBounds = true)
         } else {
             uiReplyFocused = false
             uiIslandState = newState
-            // Allow extra-bouncy closing recoil (dampingRatio 0.65f) to finish before shrinking bounds
-            shrinkWindowJob = serviceScope.launch {
-                delay(520L)
-                if (uiIslandState != IslandState.EXPANDED) {
-                    updateOverlayLayout(forceExpandedBounds = false)
+            if (immediateShrink) {
+                updateOverlayLayout(forceExpandedBounds = false)
+            } else if (wasExpanded) {
+                // Resize window back to compact bounds ONLY after the collapse spring finishes
+                shrinkWindowJob = serviceScope.launch {
+                    delay(COLLAPSE_RESIZE_DELAY_MS)
+                    if (uiIslandState != IslandState.EXPANDED) {
+                        updateOverlayLayout(forceExpandedBounds = false)
+                    }
                 }
             }
         }
@@ -531,7 +586,7 @@ class IslandAccessibilityService : AccessibilityService() {
         val wm = windowManager ?: return
 
         val lifecycleOwner = OverlayLifecycleOwner()
-        lifecycleOwner.start()
+        lifecycleOwner.start(active = uiScreenOn)
 
         val view = ComposeView(this).apply {
             setViewTreeLifecycleOwner(lifecycleOwner)
@@ -540,17 +595,18 @@ class IslandAccessibilityService : AccessibilityService() {
             setContent {
                 val settings = uiSettings
                 val profile = uiProfile
-                val displayWidthDp = (resources.displayMetrics.widthPixels / resources.displayMetrics.density).dp
-                val idleWidth = (settings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(64, 210)
-                val idleHeight = (34 + profile.capsuleHeightDeltaDp).coerceIn(22, 58)
-                val expandedWidth = (displayWidthDp - 32.dp).coerceAtLeast(280.dp)
+                val idleWidth = (settings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(36, 180)
+                val idleHeight = (30 + profile.capsuleHeightDeltaDp).coerceIn(22, 48)
                 val isExp = uiIslandState == IslandState.EXPANDED
 
-                // Transparent overshoot padding keeps bouncy spring edges unclipped at all times
+                // Strictly centered at top; generous transparent bottom padding keeps bounce overshoot unclipped
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 10.dp, bottom = if (isExp) 36.dp else 14.dp),
+                        .padding(
+                            top = OVERLAY_TOP_PADDING_DP.dp,
+                            bottom = if (isExp) OVERLAY_EXPANDED_BOTTOM_PADDING_DP.dp else OVERLAY_COMPACT_BOTTOM_PADDING_DP.dp
+                        ),
                     contentAlignment = Alignment.TopCenter
                 ) {
                     IslandPillView(
@@ -559,7 +615,6 @@ class IslandAccessibilityService : AccessibilityService() {
                         idleWidthDp = idleWidth,
                         idleHeightDp = idleHeight,
                         expandedCornerRadiusDp = settings.expandedCardCornerRadiusDp,
-                        expandedWidthDp = expandedWidth,
                         bounceIntensity = settings.bounceIntensity,
                         outlineEnabled = settings.outlineEnabled,
                         outlineThicknessDp = settings.outlineThicknessDp,
@@ -576,6 +631,8 @@ class IslandAccessibilityService : AccessibilityService() {
                         swipeUpToDismiss = settings.swipeUpToDismiss,
                         swipeHorizontalSwitch = settings.swipeHorizontalSwitch,
                         hapticFeedbackEnabled = settings.hapticFeedbackEnabled,
+                        isScreenOn = uiScreenOn,
+                        isOverlayVisible = uiOverlayVisible,
                         onExecuteAction = { action ->
                             GestureActionExecutor.execute(
                                 action = action,
@@ -630,9 +687,11 @@ class IslandAccessibilityService : AccessibilityService() {
         overlayLifecycleOwner = lifecycleOwner
         composeOverlay = view
 
+        val primaryParams = buildLayoutParams(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, expandedBounds = false)
         val attachedPrimary = runCatching {
-            wm.addView(view, buildLayoutParams(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, expandedBounds = false))
+            wm.addView(view, primaryParams)
             currentWindowType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            lastAppliedLayout = primaryParams.toAppliedSnapshot()
         }.isSuccess
 
         if (!attachedPrimary && Settings.canDrawOverlays(this)) {
@@ -642,9 +701,11 @@ class IslandAccessibilityService : AccessibilityService() {
                 @Suppress("DEPRECATION")
                 WindowManager.LayoutParams.TYPE_PHONE
             }
+            val fallbackParams = buildLayoutParams(fallbackType, expandedBounds = false)
             val attachedFallback = runCatching {
-                wm.addView(view, buildLayoutParams(fallbackType, expandedBounds = false))
+                wm.addView(view, fallbackParams)
                 currentWindowType = fallbackType
+                lastAppliedLayout = fallbackParams.toAppliedSnapshot()
             }.isSuccess
             IslandEventBus.setOverlayAttached(attachedFallback)
         } else {
@@ -693,6 +754,7 @@ class IslandAccessibilityService : AccessibilityService() {
         overlayLifecycleOwner?.destroy()
         overlayLifecycleOwner = null
         composeOverlay = null
+        lastAppliedLayout = null
     }
 
     private fun resolveActiveProfile(): DisplayProfileConfig {
@@ -709,8 +771,13 @@ class IslandAccessibilityService : AccessibilityService() {
     private fun updateOverlayLayout(forceExpandedBounds: Boolean = uiIslandState == IslandState.EXPANDED) {
         val view = composeOverlay ?: return
         val wm = windowManager ?: return
-        runCatching {
-            wm.updateViewLayout(view, buildLayoutParams(currentWindowType, forceExpandedBounds))
+        val params = buildLayoutParams(currentWindowType, forceExpandedBounds)
+        val snapshot = params.toAppliedSnapshot()
+        // Eliminate redundant IPC calls when dimensions, offsets, gravity, and flags are unchanged
+        if (snapshot == lastAppliedLayout) return
+        val updated = runCatching { wm.updateViewLayout(view, params) }.isSuccess
+        if (updated) {
+            lastAppliedLayout = snapshot
         }
     }
 
@@ -721,7 +788,7 @@ class IslandAccessibilityService : AccessibilityService() {
         val alignment = HorizontalAlignment.fromName(profile.horizontalAlignment)
         val horizontalOffsetPx = dp(profile.horizontalOffsetDp.toFloat())
         val verticalOffsetPx = dp(profile.verticalOffsetDp.toFloat())
-        val topPaddingPx = dp(10f)
+        val topPaddingPx = dp(OVERLAY_TOP_PADDING_DP.toFloat())
 
         val windowWidthPx: Int
         val windowHeightPx: Int
@@ -729,21 +796,22 @@ class IslandAccessibilityService : AccessibilityService() {
         val yPx: Int
 
         if (expandedBounds) {
-            // Full screen width so extra-bouncy horizontal overshoot (dampingRatio 0.52f) NEVER clips
-            windowWidthPx = displayWidthPx
+            // Single resize to full width + WRAP_CONTENT height at expand start so bounce overshoot never clips
+            windowWidthPx = WindowManager.LayoutParams.MATCH_PARENT
             windowHeightPx = WindowManager.LayoutParams.WRAP_CONTENT
             xPx = 0
             val cardPos = ExpandedCardPosition.fromName(profile.expandedCardPosition)
             yPx = if (cardPos == ExpandedCardPosition.BELOW_STATUS_BAR) {
                 getStatusBarHeightPx() + dp(8f) - topPaddingPx
             } else {
-                (dp(6f) + verticalOffsetPx - topPaddingPx)
+                verticalOffsetPx - topPaddingPx
             }
         } else {
-            val baseWidthDp = (uiSettings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(64, 210)
-            val baseHeightDp = (34 + profile.capsuleHeightDeltaDp).coerceIn(22, 58)
-            windowWidthPx = dp(maxOf(baseWidthDp + 68, 268).toFloat())
-            windowHeightPx = dp((baseHeightDp + 38).coerceAtLeast(72).toFloat())
+            // Tight window covering idle/compact pills (compact max 260dp + horizontal overshoot margin)
+            val baseWidthDp = (uiSettings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(36, 180)
+            val baseHeightDp = (30 + profile.capsuleHeightDeltaDp).coerceIn(22, 48)
+            windowWidthPx = dp(maxOf(baseWidthDp + 48, 284).toFloat()).coerceAtMost(displayWidthPx)
+            windowHeightPx = dp((maxOf(baseHeightDp, 36) + OVERLAY_TOP_PADDING_DP + OVERLAY_COMPACT_BOTTOM_PADDING_DP).toFloat())
             val alignOffset = when (alignment) {
                 HorizontalAlignment.LEFT -> -((displayWidthPx - windowWidthPx) / 2) + dp(8f)
                 HorizontalAlignment.CENTRE -> 0
@@ -780,6 +848,17 @@ class IslandAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun WindowManager.LayoutParams.toAppliedSnapshot(): AppliedLayoutParams =
+        AppliedLayoutParams(
+            width = width,
+            height = height,
+            x = x,
+            y = y,
+            flags = flags,
+            windowType = type,
+            gravity = gravity
+        )
+
     private fun updateOverlayVisibilityAndLayout() {
         val view = composeOverlay ?: return
         val settings = uiSettings
@@ -796,7 +875,8 @@ class IslandAccessibilityService : AccessibilityService() {
         val hiddenByLockScreen = isDeviceLocked && !settings.showOnLockScreen
 
         val hasActiveEvent = uiEvent != IslandEvent.Idle && !shouldSuppressActivityInOwnApp(uiEvent)
-        val shouldShow = effectiveMaster &&
+        val shouldShow = uiScreenOn &&
+            effectiveMaster &&
             !settings.islandPaused &&
             (isCalibrating || settings.alwaysOnCapsule || hasActiveEvent) &&
             !orientationDisabled &&
@@ -804,9 +884,19 @@ class IslandAccessibilityService : AccessibilityService() {
             !hiddenByStreaming &&
             !hiddenByLockScreen
 
-        view.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        val targetVisibility = if (shouldShow) View.VISIBLE else View.GONE
+        if (view.visibility != targetVisibility) {
+            view.visibility = targetVisibility
+        }
+        if (uiOverlayVisible != shouldShow) {
+            uiOverlayVisible = shouldShow
+        }
+        overlayLifecycleOwner?.setActive(shouldShow)
+
         if (shouldShow) {
-            updateOverlayLayout(forceExpandedBounds = uiIslandState == IslandState.EXPANDED)
+            // Keep expanded bounds alive until collapse shrink timer finishes
+            val keepExpandedBounds = uiIslandState == IslandState.EXPANDED || shrinkWindowJob?.isActive == true
+            updateOverlayLayout(forceExpandedBounds = keepExpandedBounds)
         }
     }
 
@@ -842,6 +932,11 @@ class IslandAccessibilityService : AccessibilityService() {
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
+        private const val OVERLAY_TOP_PADDING_DP = 6
+        private const val OVERLAY_COMPACT_BOTTOM_PADDING_DP = 18
+        private const val OVERLAY_EXPANDED_BOTTOM_PADDING_DP = 32
+        private const val COLLAPSE_RESIZE_DELAY_MS = 520L
+
         private const val ACTION_BT_BATTERY_LEVEL_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
         private const val EXTRA_BT_BATTERY_LEVEL = "android.bluetooth.device.extra.BATTERY_LEVEL"
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"

@@ -96,13 +96,13 @@ class PreferencesRepository(private val context: Context) {
                 hideInStreamingApps = prefs[Keys.HIDE_IN_STREAMING_APPS] ?: true,
                 showOnLockScreen = prefs[Keys.SHOW_ON_LOCK_SCREEN] ?: true,
                 alwaysOnCapsule = prefs[Keys.ALWAYS_ON_CAPSULE] ?: true,
-                capsuleWidthDp = prefs[Keys.CAPSULE_WIDTH_DP] ?: 112,
+                capsuleWidthDp = prefs[Keys.CAPSULE_WIDTH_DP] ?: 44,
                 outlineEnabled = prefs[Keys.OUTLINE_ENABLED] ?: false,
                 outlineThicknessDp = prefs[Keys.OUTLINE_THICKNESS_DP] ?: 1,
                 outlineColorHex = prefs[Keys.OUTLINE_COLOR_HEX] ?: "#4285FF",
                 animatedHighlight = prefs[Keys.ANIMATED_HIGHLIGHT] ?: false,
                 highlightColorHex = prefs[Keys.HIGHLIGHT_COLOR_HEX] ?: "#4285FF",
-                expandedCardCornerRadiusDp = prefs[Keys.EXPANDED_CORNER_RADIUS_DP] ?: 48,
+                expandedCardCornerRadiusDp = (prefs[Keys.EXPANDED_CORNER_RADIUS_DP] ?: 32).coerceIn(16, 36),
                 bounceIntensity = BounceIntensity.fromName(prefs[Keys.BOUNCE_INTENSITY]),
                 portraitConfig = portrait,
                 landscapeConfig = landscape,
@@ -187,7 +187,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun setCapsuleWidthDp(widthDp: Int) {
-        context.islandDataStore.edit { it[Keys.CAPSULE_WIDTH_DP] = widthDp.coerceIn(72, 160) }
+        context.islandDataStore.edit { it[Keys.CAPSULE_WIDTH_DP] = widthDp.coerceIn(36, 160) }
     }
 
     suspend fun setOutlineEnabled(enabled: Boolean) {
@@ -211,7 +211,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun setExpandedCardCornerRadiusDp(radiusDp: Int) {
-        context.islandDataStore.edit { it[Keys.EXPANDED_CORNER_RADIUS_DP] = radiusDp.coerceIn(16, 48) }
+        context.islandDataStore.edit { it[Keys.EXPANDED_CORNER_RADIUS_DP] = radiusDp.coerceIn(16, 36) }
     }
 
     suspend fun setPortraitConfig(config: DisplayProfileConfig) {

@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.LruCache
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -28,17 +29,17 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -55,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -65,8 +67,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -74,10 +80,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -89,6 +97,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sin
@@ -96,14 +105,18 @@ import kotlin.math.sin
 private val DefaultAmbientStart = Color(0xFF4A2B30)
 private val DefaultAmbientEnd = Color(0xFF1E2228)
 private val WavyPlayedBlue = Color(0xFF9CC9FF)
+private val TabularStyle = TextStyle(fontFeatureSettings = "tnum")
+
+// Cache extracted dominant palette colors per track identity so Palette never re-runs on progress ticks
+private val ambientColorCache = LruCache<String, Pair<Color, Color>>(24)
 
 /**
- * Frosted glassmorphism Expanded Music Card matching Android 13-15 Material You media player:
- * - Dynamic Palette-extracted ambient gradient + RenderEffect blur backdrop (API 31+) + hairline border
- * - 68dp rounded-square album art with shadow and translucent border
- * - Animated wavy/squiggly Canvas seekbar (flattens when paused) + tabular timestamps
+ * Frosted glassmorphism Expanded Music Card:
+ * - Palette-extracted ambient gradient cached per track ID + RenderEffect blur backdrop (API 31+)
+ * - Tight wrapContentHeight layout (min 240dp, 18dp padding, 14dp spacing) so Volume & Controls never clip
+ * - Single clean title/artist Column (maxLines = 1, ellipsis) with zero duplicate text layers
+ * - Hardware-friendly drawWithCache wavy seekbar & graphicsLayer waveform icon paused when idle/screen off
  * - Inline real AudioManager STREAM_MUSIC volume pill slider
- * - Previous (48dp), solid white Play/Pause (64dp), Next (48dp), and animated waveform shortcut
  */
 @Composable
 fun ExpandedMediaPlayerCard(
@@ -115,7 +128,8 @@ fun ExpandedMediaPlayerCard(
     durationMs: Long,
     updatedAtElapsedMs: Long,
     playbackSpeed: Float = 1f,
-    cornerRadiusDp: Dp = 36.dp,
+    cornerRadiusDp: Dp = 32.dp,
+    isScreenOn: Boolean = true,
     onPlayPause: () -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
@@ -125,52 +139,82 @@ fun ExpandedMediaPlayerCard(
     onHeaderClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
-
-    // 1. Dynamic ambient color extracted off the main thread via AndroidX Palette
-    var accentPair by remember(albumArt) {
-        mutableStateOf(DefaultAmbientStart to DefaultAmbientEnd)
+    val hasValidArt = albumArt != null && !albumArt.isRecycled
+    val trackCacheKey = remember(title, artist) {
+        "${title.trim().lowercase()}|${artist.trim().lowercase()}"
     }
-    LaunchedEffect(albumArt) {
-        accentPair = if (albumArt != null && !albumArt.isRecycled) {
-            withContext(Dispatchers.Default) {
-                extractAmbientColors(albumArt)
+
+    // 1. Dynamic ambient color extracted once per track off the main thread and cached in LruCache
+    var accentPair by remember(trackCacheKey, hasValidArt) {
+        mutableStateOf(
+            if (hasValidArt) {
+                ambientColorCache.get(trackCacheKey) ?: (DefaultAmbientStart to DefaultAmbientEnd)
+            } else {
+                DefaultAmbientStart to DefaultAmbientEnd
             }
-        } else {
-            DefaultAmbientStart to DefaultAmbientEnd
+        )
+    }
+    LaunchedEffect(trackCacheKey, hasValidArt, albumArt) {
+        if (albumArt == null || albumArt.isRecycled) {
+            accentPair = DefaultAmbientStart to DefaultAmbientEnd
+            return@LaunchedEffect
         }
+        ambientColorCache.get(trackCacheKey)?.let { cached ->
+            accentPair = cached
+            return@LaunchedEffect
+        }
+        val extracted = withContext(Dispatchers.Default) {
+            extractAmbientColors(albumArt)
+        }
+        ambientColorCache.put(trackCacheKey, extracted)
+        accentPair = extracted
     }
 
-    // 2. Live playback position ticker
+    // 2. Throttled live playback position ticker (600ms), paused when not playing or screen off
     var tickerElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    LaunchedEffect(isPlaying, updatedAtElapsedMs, playbackSpeed) {
+    LaunchedEffect(isPlaying, isScreenOn, updatedAtElapsedMs, playbackSpeed) {
         tickerElapsedMs = SystemClock.elapsedRealtime()
-        while (isPlaying) {
-            delay(120L)
+        while (isPlaying && isScreenOn) {
+            delay(600L)
             tickerElapsedMs = SystemClock.elapsedRealtime()
         }
     }
 
     val safeDuration = durationMs.coerceAtLeast(0L)
-    val livePositionMs = if (isPlaying && safeDuration > 0L) {
-        val delta = ((tickerElapsedMs - updatedAtElapsedMs).coerceAtLeast(0L) * playbackSpeed).toLong()
-        (positionMs + delta).coerceIn(0L, safeDuration)
-    } else {
-        positionMs.coerceIn(0L, safeDuration.coerceAtLeast(positionMs))
-    }
-
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
-    val displayFraction = when {
-        isScrubbing -> scrubFraction.coerceIn(0f, 1f)
-        safeDuration > 0L -> (livePositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-        else -> 0f
+
+    val displayedPosMs by remember(positionMs, safeDuration, isPlaying, updatedAtElapsedMs, playbackSpeed, isScrubbing) {
+        derivedStateOf {
+            if (isScrubbing && safeDuration > 0L) {
+                (safeDuration * scrubFraction).roundToLong()
+            } else if (isPlaying && safeDuration > 0L) {
+                val delta = ((tickerElapsedMs - updatedAtElapsedMs).coerceAtLeast(0L) * playbackSpeed).toLong()
+                (positionMs + delta).coerceIn(0L, safeDuration)
+            } else {
+                positionMs.coerceIn(0L, safeDuration.coerceAtLeast(positionMs))
+            }
+        }
     }
-    val displayedPosMs = if (isScrubbing && safeDuration > 0L) {
-        (safeDuration * scrubFraction).roundToLong()
-    } else {
-        livePositionMs
+
+    val displayFraction by remember(safeDuration, isScrubbing) {
+        derivedStateOf {
+            when {
+                isScrubbing -> scrubFraction.coerceIn(0f, 1f)
+                safeDuration > 0L -> (displayedPosMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+                else -> 0f
+            }
+        }
     }
-    val remainingMs = (safeDuration - displayedPosMs).coerceAtLeast(0L)
+
+    val displayedSec by remember { derivedStateOf { (displayedPosMs / 1000L).coerceAtLeast(0L) } }
+    val remainingSec by remember(safeDuration) {
+        derivedStateOf { ((safeDuration - displayedPosMs).coerceAtLeast(0L) / 1000L) }
+    }
+    val elapsedLabel = remember(displayedSec) { formatPlayerSeconds(displayedSec) }
+    val remainingLabel = remember(remainingSec, safeDuration) {
+        if (safeDuration > 0L) "-${formatPlayerSeconds(remainingSec)}" else "-0:00"
+    }
 
     // 3. Real AudioManager media volume binding + live ContentObserver sync
     val audioManager = remember(context) {
@@ -183,11 +227,17 @@ fun ExpandedMediaPlayerCard(
         val current = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
         mutableFloatStateOf((current.toFloat() / maxVolume.toFloat()).coerceIn(0f, 1f))
     }
-    DisposableEffect(context, audioManager) {
+    DisposableEffect(context, audioManager, isScreenOn) {
+        if (!isScreenOn) {
+            return@DisposableEffect onDispose {}
+        }
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
                 val cur = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: return
-                volumeFraction = (cur.toFloat() / maxVolume.toFloat()).coerceIn(0f, 1f)
+                val next = (cur.toFloat() / maxVolume.toFloat()).coerceIn(0f, 1f)
+                if (abs(next - volumeFraction) > 0.001f) {
+                    volumeFraction = next
+                }
             }
         }
         runCatching {
@@ -202,72 +252,71 @@ fun ExpandedMediaPlayerCard(
         }
     }
 
-    val shape = RoundedCornerShape(cornerRadiusDp)
+    val safeRadius = cornerRadiusDp.coerceIn(16.dp, 36.dp)
+    val shape = remember(safeRadius) { RoundedCornerShape(safeRadius) }
+    val artShape = remember { RoundedCornerShape(18.dp) }
+    val animateMotion = isPlaying && isScreenOn
 
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .wrapContentHeight()
+            .heightIn(min = 240.dp)
             .clip(shape)
             .border(width = 1.dp, color = Color.White.copy(alpha = 0.18f), shape = shape)
     ) {
-        // Frosted / ambient blurred backdrop layer only (never blurs foreground text or controls)
+        // Frosted / ambient blurred backdrop layer only (cached brushes sized cleanly to card bounds)
         Box(
             modifier = Modifier
                 .matchParentSize()
                 .background(Color.Black.copy(alpha = 0.55f))
                 .then(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        Modifier.blur(28.dp)
+                        Modifier.blur(24.dp)
                     } else {
                         Modifier
                     }
                 )
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(
-                                accentPair.first.copy(alpha = 0.88f),
-                                accentPair.second.copy(alpha = 0.82f),
-                                Color(0xFF14171D).copy(alpha = 0.88f)
-                            ),
-                            start = Offset.Zero,
-                            end = Offset(900f, 900f)
-                        )
+                .drawWithCache {
+                    val linear = Brush.linearGradient(
+                        colors = listOf(
+                            accentPair.first.copy(alpha = 0.88f),
+                            accentPair.second.copy(alpha = 0.82f),
+                            Color(0xFF14171D).copy(alpha = 0.88f)
+                        ),
+                        start = Offset.Zero,
+                        end = Offset(size.width, size.height)
                     )
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(
-                                accentPair.first.copy(alpha = 0.48f),
-                                Color.Transparent
-                            ),
-                            center = Offset(180f, 120f),
-                            radius = 650f
-                        )
+                    val radial = Brush.radialGradient(
+                        colors = listOf(
+                            accentPair.first.copy(alpha = 0.48f),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width * 0.22f, size.height * 0.20f),
+                        radius = size.maxDimension * 0.85f
                     )
-            )
-        }
+                    onDrawBehind {
+                        drawRect(brush = linear)
+                        drawRect(brush = radial)
+                    }
+                }
+        )
 
         // Subtle crisp dark scrim ensuring accessible contrast over bright album art
         Box(
             modifier = Modifier
                 .matchParentSize()
-                .background(Color.Black.copy(alpha = 0.24f))
+                .background(Color.Black.copy(alpha = 0.26f))
         )
 
-        // Foreground sharp content
+        // Foreground sharp content — wrapContentHeight ensures nothing clips vertically
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 20.dp)
+                .wrapContentHeight()
+                .padding(18.dp)
         ) {
-            // Top Header Row: 68dp album art + bold title + muted artist
+            // Top Header Row: 68dp album art + single clean Column (maxLines = 1, ellipsis)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -279,9 +328,9 @@ fun ExpandedMediaPlayerCard(
                 Box(
                     modifier = Modifier
                         .size(68.dp)
-                        .shadow(elevation = 10.dp, shape = RoundedCornerShape(18.dp), clip = false)
-                        .clip(RoundedCornerShape(18.dp))
-                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(18.dp))
+                        .shadow(elevation = 8.dp, shape = artShape, clip = false)
+                        .clip(artShape)
+                        .border(1.dp, Color.White.copy(alpha = 0.22f), artShape)
                         .background(accentPair.first.copy(alpha = 0.65f)),
                     contentAlignment = Alignment.Center
                 ) {
@@ -302,35 +351,36 @@ fun ExpandedMediaPlayerCard(
                     }
                 }
 
-                Spacer(modifier = Modifier.width(16.dp))
+                Spacer(modifier = Modifier.width(14.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = title.ifBlank { "Not playing" },
                         color = Color.White,
                         fontSize = 18.sp,
-                        lineHeight = 23.sp,
+                        lineHeight = 22.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = artist.ifBlank { "Unknown artist" },
                         color = Color.White.copy(alpha = 0.72f),
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Wavy / Squiggly Seekbar (Material You style)
+            // Wavy / Squiggly Seekbar (drawWithCache + reused Path + paused when !animateMotion)
             WavySeekbar(
                 progress = displayFraction,
-                isPlaying = isPlaying,
+                animate = animateMotion,
                 enabled = safeDuration > 0L,
                 onValueChange = { fraction ->
                     isScrubbing = true
@@ -344,7 +394,7 @@ fun ExpandedMediaPlayerCard(
                 }
             )
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(2.dp))
 
             // Timestamp Row
             Row(
@@ -352,22 +402,22 @@ fun ExpandedMediaPlayerCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = formatPlayerTime(displayedPosMs),
+                    text = elapsedLabel,
                     color = Color.White.copy(alpha = 0.92f),
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
-                    style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
+                    style = TabularStyle
                 )
                 Text(
-                    text = if (safeDuration > 0L) "-${formatPlayerTime(remainingMs)}" else "-0:00",
+                    text = remainingLabel,
                     color = Color.White.copy(alpha = 0.85f),
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
-                    style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
+                    style = TabularStyle
                 )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Inline Pill Volume Control Bar wired directly to AudioManager.STREAM_MUSIC
             InlineVolumeSlider(
@@ -382,7 +432,7 @@ fun ExpandedMediaPlayerCard(
                 }
             )
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Bottom Media Controls Row: center Previous / white Play-Pause / Next + far-right waveform
             Row(
@@ -414,7 +464,7 @@ fun ExpandedMediaPlayerCard(
 
                     Box(
                         modifier = Modifier
-                            .size(64.dp)
+                            .size(60.dp)
                             .expressivePressScale(0.90f)
                             .shadow(elevation = 6.dp, shape = CircleShape)
                             .clip(CircleShape)
@@ -426,7 +476,7 @@ fun ExpandedMediaPlayerCard(
                             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (isPlaying) "Pause" else "Play",
                             tint = Color(0xFF111111),
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(30.dp)
                         )
                     }
 
@@ -457,12 +507,13 @@ fun ExpandedMediaPlayerCard(
                             .size(40.dp)
                             .expressivePressScale(0.88f)
                             .clip(CircleShape)
-                            .clickable {
-                                onOpenSourceOrOutput()
-                            },
+                            .clickable(onClick = onOpenSourceOrOutput),
                         contentAlignment = Alignment.Center
                     ) {
-                        AnimatedWaveformIcon(isPlaying = isPlaying, tint = Color.White.copy(alpha = 0.90f))
+                        AnimatedWaveformIcon(
+                            animate = animateMotion,
+                            tint = Color.White.copy(alpha = 0.90f)
+                        )
                     }
                 }
             }
@@ -473,26 +524,35 @@ fun ExpandedMediaPlayerCard(
 @Composable
 private fun WavySeekbar(
     progress: Float,
-    isPlaying: Boolean,
+    animate: Boolean,
     enabled: Boolean,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit
 ) {
     val amplitudeFactor by animateFloatAsState(
-        targetValue = if (isPlaying) 1f else 0f,
+        targetValue = if (animate) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow),
         label = "waveAmp"
     )
-    val infiniteTransition = rememberInfiniteTransition(label = "wavePhase")
-    val phase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "waveOffset"
-    )
+    // Only spin an infinite transition while actually playing with the screen on
+    val phase = if (animate) {
+        val infiniteTransition = rememberInfiniteTransition(label = "wavePhase")
+        val animatedPhase by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "waveOffset"
+        )
+        animatedPhase
+    } else {
+        0f
+    }
+
+    val wavePath = remember { Path() }
+    val unplayedColor = remember { Color.White.copy(alpha = 0.30f) }
 
     Box(
         modifier = Modifier
@@ -519,59 +579,71 @@ private fun WavySeekbar(
                     onDragEnd = { onValueChangeFinished() },
                     onDragCancel = { onValueChangeFinished() }
                 )
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val cy = size.height / 2f
-            val strokePx = 3.dp.toPx()
-            val thumbRadius = 5.dp.toPx()
-            val usableWidth = (size.width - thumbRadius * 2f).coerceAtLeast(1f)
-            val thumbX = thumbRadius + usableWidth * progress.coerceIn(0f, 1f)
-
-            // Unplayed straight translucent track
-            if (size.width - thumbX > thumbRadius) {
-                drawLine(
-                    color = Color.White.copy(alpha = 0.30f),
-                    start = Offset(thumbX, cy),
-                    end = Offset(size.width - thumbRadius, cy),
-                    strokeWidth = strokePx,
-                    cap = StrokeCap.Round
-                )
             }
-
-            // Played animated sine-wave portion (smoothly flattens when paused)
-            val startX = thumbRadius
-            val endX = thumbX
-            if (endX > startX) {
+            .drawWithCache {
+                val cy = size.height / 2f
+                val strokePx = 3.dp.toPx()
+                val thumbRadius = 5.dp.toPx()
+                val usableWidth = (size.width - thumbRadius * 2f).coerceAtLeast(1f)
                 val wavelengthPx = 28.dp.toPx()
-                val maxAmpPx = 3.8.dp.toPx() * amplitudeFactor
-                val path = Path()
+                val baseAmpPx = 3.8.dp.toPx()
                 val step = 2.dp.toPx()
-                var x = startX
-                path.moveTo(x, cy + sin(((x - startX) / wavelengthPx) * (2f * PI).toFloat() - phase) * maxAmpPx)
-                while (x < endX) {
-                    x = (x + step).coerceAtMost(endX)
-                    // Taper wave near the thumb so it joins seamlessly
-                    val taper = ((endX - x) / 14.dp.toPx()).coerceIn(0f, 1f)
-                    val y = cy + sin(((x - startX) / wavelengthPx) * (2f * PI).toFloat() - phase) * maxAmpPx * taper
-                    path.lineTo(x, y)
-                }
-                drawPath(
-                    path = path,
-                    color = WavyPlayedBlue,
-                    style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                )
-            }
+                val taperPx = 14.dp.toPx()
+                val twoPi = (2f * PI).toFloat()
+                val waveStroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
-            // Solid white 10dp diameter thumb
-            drawCircle(
-                color = Color.White,
-                radius = thumbRadius,
-                center = Offset(thumbX, cy)
-            )
-        }
-    }
+                onDrawBehind {
+                    val thumbX = thumbRadius + usableWidth * progress.coerceIn(0f, 1f)
+
+                    // Unplayed straight translucent track
+                    if (size.width - thumbX > thumbRadius) {
+                        drawLine(
+                            color = unplayedColor,
+                            start = Offset(thumbX, cy),
+                            end = Offset(size.width - thumbRadius, cy),
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Round
+                        )
+                    }
+
+                    // Played animated sine-wave portion reusing a single Path instance
+                    val startX = thumbRadius
+                    val endX = thumbX
+                    if (endX > startX) {
+                        val maxAmpPx = baseAmpPx * amplitudeFactor
+                        wavePath.reset()
+                        var x = startX
+                        if (maxAmpPx < 0.1f) {
+                            wavePath.moveTo(startX, cy)
+                            wavePath.lineTo(endX, cy)
+                        } else {
+                            wavePath.moveTo(
+                                x,
+                                cy + sin(((x - startX) / wavelengthPx) * twoPi - phase) * maxAmpPx
+                            )
+                            while (x < endX) {
+                                x = (x + step).coerceAtMost(endX)
+                                val taper = ((endX - x) / taperPx).coerceIn(0f, 1f)
+                                val y = cy + sin(((x - startX) / wavelengthPx) * twoPi - phase) * maxAmpPx * taper
+                                wavePath.lineTo(x, y)
+                            }
+                        }
+                        drawPath(
+                            path = wavePath,
+                            color = WavyPlayedBlue,
+                            style = waveStroke
+                        )
+                    }
+
+                    // Solid white 10dp diameter thumb
+                    drawCircle(
+                        color = Color.White,
+                        radius = thumbRadius,
+                        center = Offset(thumbX, cy)
+                    )
+                }
+            }
+    )
 }
 
 @Composable
@@ -584,14 +656,27 @@ private fun InlineVolumeSlider(
         fraction < 0.5f -> Icons.AutoMirrored.Rounded.VolumeDown
         else -> Icons.AutoMirrored.Rounded.VolumeUp
     }
-    val shape = RoundedCornerShape(21.dp)
+    val shape = remember { RoundedCornerShape(21.dp) }
+    val fillColor = remember { Color.White.copy(alpha = 0.35f) }
 
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(42.dp)
             .clip(shape)
             .background(Color.White.copy(alpha = 0.15f))
+            .drawBehind {
+                val fillW = size.width * fraction.coerceIn(0f, 1f)
+                if (fillW > 0f) {
+                    val r = size.height / 2f
+                    drawRoundRect(
+                        color = fillColor,
+                        topLeft = Offset.Zero,
+                        size = Size(fillW, size.height),
+                        cornerRadius = CornerRadius(r, r)
+                    )
+                }
+            }
             .pointerInput(Unit) {
                 detectTapGestures { offset ->
                     onFractionChange((offset.x / size.width.toFloat()).coerceIn(0f, 1f))
@@ -610,15 +695,6 @@ private fun InlineVolumeSlider(
             },
         contentAlignment = Alignment.CenterStart
     ) {
-        val fillWidth = maxWidth * fraction.coerceIn(0f, 1f)
-        Box(
-            modifier = Modifier
-                .width(fillWidth)
-                .fillMaxHeight()
-                .clip(shape)
-                .background(Color.White.copy(alpha = 0.35f))
-        )
-
         Row(
             modifier = Modifier.padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -634,7 +710,8 @@ private fun InlineVolumeSlider(
                 text = "Volume",
                 color = Color.White,
                 fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
             )
         }
     }
@@ -642,36 +719,48 @@ private fun InlineVolumeSlider(
 
 @Composable
 private fun AnimatedWaveformIcon(
-    isPlaying: Boolean,
+    animate: Boolean,
     tint: Color
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "mediaWaveform")
-    val phase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "waveformPhase"
-    )
-    val baseHeights = listOf(0.45f, 0.78f, 1.0f, 0.65f, 0.40f)
+    // Only allocate an infinite transition while actively playing on a live screen
+    val phase = if (animate) {
+        val infiniteTransition = rememberInfiniteTransition(label = "mediaWaveform")
+        val animatedPhase by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1250, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "waveformPhase"
+        )
+        animatedPhase
+    } else {
+        0f
+    }
+
+    val baseHeights = remember { listOf(0.45f, 0.78f, 1.0f, 0.65f, 0.40f) }
+    val barShape = remember { RoundedCornerShape(50) }
+
+    // Fixed bar height + graphicsLayer scaleY avoids measure/layout passes every animation frame
     Row(
         horizontalArrangement = Arrangement.spacedBy(2.5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         baseHeights.forEachIndexed { index, base ->
-            val h = if (isPlaying) {
-                val wave = sin(phase + index * 1.15f) * 0.5f + 0.5f
-                (6f + 13f * (base * 0.55f + wave * 0.45f)).dp
-            } else {
-                (6f + 7f * base).dp
-            }
             Box(
                 modifier = Modifier
                     .width(2.6.dp)
-                    .height(h)
-                    .clip(RoundedCornerShape(50))
+                    .height(19.dp)
+                    .graphicsLayer {
+                        scaleY = if (animate) {
+                            val wave = sin(phase + index * 1.15f) * 0.5f + 0.5f
+                            (0.30f + 0.70f * (base * 0.55f + wave * 0.45f)).coerceIn(0.25f, 1f)
+                        } else {
+                            (0.32f + 0.36f * base).coerceIn(0.25f, 1f)
+                        }
+                    }
+                    .clip(barShape)
                     .background(tint)
             )
         }
@@ -725,7 +814,7 @@ fun openAudioOutputSwitcher(context: Context): Boolean {
     return runCatching { context.startActivity(bluetoothSettings) }.isSuccess
 }
 
-private fun formatPlayerTime(ms: Long): String {
-    val totalSec = (ms / 1000L).coerceAtLeast(0L)
-    return "%d:%02d".format(totalSec / 60L, totalSec % 60L)
+private fun formatPlayerSeconds(totalSec: Long): String {
+    val safe = totalSec.coerceAtLeast(0L)
+    return "%d:%02d".format(safe / 60L, safe % 60L)
 }

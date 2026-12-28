@@ -3,7 +3,7 @@
 Pure-black OLED Dynamic Island overlay app for Android built with **Kotlin**, **Jetpack Compose**, **Material 3 Expressive spring physics**, **DataStore Preferences**, **Quick Settings `TileService`**, and **Shizuku** integration.
 
 ## Download
-- **Latest APK (`v1.3.0` Debug):** [Download `ExpressiveIsland-v1.3.0-debug.apk`](https://github.com/DENJI-FR/ExpressiveIsland/raw/main/ExpressiveIsland-v1.3.0-debug.apk)
+- **Latest APK (`v1.4.0` Debug):** [Download `ExpressiveIsland-v1.4.0-debug.apk`](https://github.com/DENJI-FR/ExpressiveIsland/raw/main/ExpressiveIsland-v1.4.0-debug.apk)
 - **Previous Builds:** [`apk` branch](https://github.com/DENJI-FR/ExpressiveIsland/tree/apk)
 
 ## Design System
@@ -27,7 +27,7 @@ Pure-black OLED Dynamic Island overlay app for Android built with **Kotlin**, **
 ## Pixel-Style Expressive Animations
 - `ui/theme/IslandMotion.kt`: Emphasized cubic-bezier screen transitions, organic spatial/bouncy spring specs, tactile press scales, and staggered card entrances.
 - `ui/components/ExpressiveCapsule.kt`: Interactive Compose capsule preview featuring the animated unlocked padlock + stroke-drawn blue checkmark, rotating `SweepGradient` highlight, equalizer bars, charging arc, Bluetooth ripples, call waveform, and timer ring.
-- `service/IslandOverlayCapsuleView.kt`: Hardware-accelerated overlay `View` driven by a `Choreographer`-synced damped harmonic oscillator spring stepper for smooth 60/120Hz morphs on device unlock (`ACTION_USER_PRESENT`), charging (`ACTION_POWER_CONNECTED`), Bluetooth connect/disconnect, and incoming notifications.
+- `ui/IslandPillView.kt` + `service/IslandAccessibilityService.kt`: Compose floating overlay hosted via `TYPE_ACCESSIBILITY_OVERLAY` with `SizeTransform` spring morphing, `contentKey`-stabilized transitions, cached `WindowManager.LayoutParams` updates, `LruCache` palette extraction, `drawWithCache` wavy seekbar, `graphicsLayer` equalizer bars, and screen-off animation/lifecycle pausing.
 
 ## Build
 ```bash

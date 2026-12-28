@@ -316,8 +316,7 @@ fun AppearanceScreen(
                                     Spacer(modifier = Modifier.height(10.dp))
                                     IslandDottedSlider(
                                         value = settings.capsuleWidthDp.toFloat(),
-                                        valueRange = 72f..160f,
-                                        steps = 7,
+                                        valueRange = 36f..160f,
                                         onValueChange = { onCapsuleWidthChange(it.roundToInt()) }
                                     )
                                 }
@@ -503,8 +502,8 @@ fun AppearanceScreen(
                                     }
                                     Spacer(modifier = Modifier.height(10.dp))
                                     IslandDottedSlider(
-                                        value = settings.expandedCardCornerRadiusDp.toFloat(),
-                                        valueRange = 16f..48f,
+                                        value = settings.expandedCardCornerRadiusDp.coerceIn(16, 36).toFloat(),
+                                        valueRange = 16f..36f,
                                         onValueChange = { onCornerRadiusChange(it.roundToInt()) }
                                     )
                                     Spacer(modifier = Modifier.height(8.dp))
@@ -519,7 +518,7 @@ fun AppearanceScreen(
                                         style = MaterialTheme.typography.labelLarge,
                                         color = palette.accentSoft,
                                         modifier = Modifier
-                                            .clickable { onCornerRadiusChange(48) }
+                                            .clickable { onCornerRadiusChange(32) }
                                             .padding(vertical = 4.dp)
                                     )
                                 }
