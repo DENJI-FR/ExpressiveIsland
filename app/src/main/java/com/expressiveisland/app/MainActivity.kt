@@ -203,6 +203,7 @@ class MainActivity : ComponentActivity() {
                             onBack = { navController.popBackStack() },
                             onToggleAlwaysOnCapsule = { scope.launch { repo.setAlwaysOnCapsule(it) } },
                             onCapsuleWidthChange = { scope.launch { repo.setCapsuleWidthDp(it) } },
+                            onBounceIntensityChange = { scope.launch { repo.setBounceIntensity(it) } },
                             onToggleOutline = { scope.launch { repo.setOutlineEnabled(it) } },
                             onOutlineThicknessChange = { scope.launch { repo.setOutlineThicknessDp(it) } },
                             onOutlineColorChange = { scope.launch { repo.setOutlineColorHex(it) } },

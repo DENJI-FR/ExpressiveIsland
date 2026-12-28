@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.expressiveisland.app.gestures.GestureAction
 import com.expressiveisland.app.model.AppThemeMode
+import com.expressiveisland.app.model.BounceIntensity
 import com.expressiveisland.app.model.BurnInLevel
 import com.expressiveisland.app.model.DisplayProfileConfig
 import com.expressiveisland.app.model.IslandSettings
@@ -53,6 +54,7 @@ class PreferencesRepository(private val context: Context) {
         val ANIMATED_HIGHLIGHT = booleanPreferencesKey("animated_highlight")
         val HIGHLIGHT_COLOR_HEX = stringPreferencesKey("highlight_color_hex")
         val EXPANDED_CORNER_RADIUS_DP = intPreferencesKey("expanded_corner_radius_dp")
+        val BOUNCE_INTENSITY = stringPreferencesKey("bounce_intensity")
         val PORTRAIT_CONFIG_JSON = stringPreferencesKey("portrait_config_json")
         val LANDSCAPE_CONFIG_JSON = stringPreferencesKey("landscape_config_json")
         val SHORTCUT_PACKAGES = stringSetPreferencesKey("compatibility_shortcut_packages")
@@ -101,6 +103,7 @@ class PreferencesRepository(private val context: Context) {
                 animatedHighlight = prefs[Keys.ANIMATED_HIGHLIGHT] ?: false,
                 highlightColorHex = prefs[Keys.HIGHLIGHT_COLOR_HEX] ?: "#4285FF",
                 expandedCardCornerRadiusDp = prefs[Keys.EXPANDED_CORNER_RADIUS_DP] ?: 48,
+                bounceIntensity = BounceIntensity.fromName(prefs[Keys.BOUNCE_INTENSITY]),
                 portraitConfig = portrait,
                 landscapeConfig = landscape,
                 compatibilityShortcutPackages = prefs[Keys.SHORTCUT_PACKAGES] ?: emptySet(),
@@ -270,5 +273,9 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setHapticFeedbackEnabled(enabled: Boolean) {
         context.islandDataStore.edit { it[Keys.HAPTIC_FEEDBACK_ENABLED] = enabled }
+    }
+
+    suspend fun setBounceIntensity(intensity: BounceIntensity) {
+        context.islandDataStore.edit { it[Keys.BOUNCE_INTENSITY] = intensity.name }
     }
 }

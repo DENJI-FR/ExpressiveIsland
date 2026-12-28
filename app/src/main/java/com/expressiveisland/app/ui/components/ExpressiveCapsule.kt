@@ -89,6 +89,7 @@ fun ExpressiveCapsulePreview(
     contentAlpha: Float = 1f,
     effectAlpha: Float = 1f,
     capsuleHeightDp: Dp = 36.dp,
+    bounceIntensity: com.expressiveisland.app.model.BounceIntensity = com.expressiveisland.app.model.BounceIntensity.EXTRA_BOUNCY,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null
 ) {
@@ -109,21 +110,31 @@ fun ExpressiveCapsulePreview(
         else -> 40.dp
     }
 
+    val isExpanding = state != CapsulePreviewState.IDLE
+    val capsuleSpring = androidx.compose.animation.core.spring<Dp>(
+        dampingRatio = if (isExpanding) bounceIntensity.openDampingRatio else bounceIntensity.closeDampingRatio,
+        stiffness = if (isExpanding) androidx.compose.animation.core.Spring.StiffnessMediumLow else androidx.compose.animation.core.Spring.StiffnessMedium
+    )
+    val popSpring = androidx.compose.animation.core.spring<Float>(
+        dampingRatio = bounceIntensity.contentDampingRatio,
+        stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+    )
+
     val width by animateDpAsState(
         targetValue = targetWidth,
-        animationSpec = IslandMotion.bouncyCapsuleSpring(),
+        animationSpec = capsuleSpring,
         label = "capsuleWidth"
     )
     val height by animateDpAsState(
         targetValue = targetHeight,
-        animationSpec = IslandMotion.bouncyCapsuleSpring(),
+        animationSpec = capsuleSpring,
         label = "capsuleHeight"
     )
 
     val popScale = remember { Animatable(1f) }
-    LaunchedEffect(state) {
-        popScale.snapTo(0.92f)
-        popScale.animateTo(1f, animationSpec = IslandMotion.bouncyCapsuleSpring())
+    LaunchedEffect(state, bounceIntensity) {
+        popScale.snapTo(0.88f)
+        popScale.animateTo(1f, animationSpec = popSpring)
     }
 
     val infiniteTransition = rememberInfiniteTransition(label = "capsuleHighlight")

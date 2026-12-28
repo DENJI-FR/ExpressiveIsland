@@ -3,6 +3,7 @@ package com.expressiveisland.app.service
 import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -11,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.media.AudioManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -23,7 +25,9 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,6 +68,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner, ViewModelStoreOwner {
     private val lifecycleRegistry = LifecycleRegistry(this)
@@ -94,6 +99,9 @@ class IslandAccessibilityService : AccessibilityService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var windowManager: WindowManager? = null
     private var keyguardManager: KeyguardManager? = null
+    private var batteryManager: BatteryManager? = null
+    private var audioManager: AudioManager? = null
+    private var notificationManager: NotificationManager? = null
 
     private var composeOverlay: ComposeView? = null
     private var overlayLifecycleOwner: OverlayLifecycleOwner? = null
@@ -107,8 +115,8 @@ class IslandAccessibilityService : AccessibilityService() {
     private var uiEffectAlpha by mutableStateOf(1f)
     private var uiProfile by mutableStateOf(DisplayProfileConfig(enabled = true))
     private var uiReplyFocused by mutableStateOf(false)
-    private var uiActivityCount by mutableStateOf(0)
-    private var uiActivityIndex by mutableStateOf(0)
+    private var uiActivityCount by mutableIntStateOf(0)
+    private var uiActivityIndex by mutableIntStateOf(0)
 
     private var liveCalibration: LiveCalibrationOverride? = null
     private var masterOverride: Boolean? = null
@@ -117,6 +125,10 @@ class IslandAccessibilityService : AccessibilityService() {
     private var isDeviceLocked = false
     private var lastActivityElapsedMs = SystemClock.elapsedRealtime()
     private var lastBatteryPlugged = false
+    private var lastRingerMode = AudioManager.RINGER_MODE_NORMAL
+    private var lastDndFilter = NotificationManager.INTERRUPTION_FILTER_ALL
+    private var lastMusicVolume = -1
+    private var receiversWarmedUp = false
 
     private var burnInJob: Job? = null
     private var transientClearJob: Job? = null
@@ -142,31 +154,20 @@ class IslandAccessibilityService : AccessibilityService() {
                     emitTimedTransient(IslandEvent.Unlocked(), durationMs = 2_200L)
                 }
                 Intent.ACTION_BATTERY_CHANGED -> {
-                    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-                    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-                    val pct = if (level >= 0) ((level * 100f) / scale).toInt() else IslandEventBus.batteryPercent.value
-                    val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
-                    val justPluggedIn = plugged && !lastBatteryPlugged
-                    lastBatteryPlugged = plugged
-                    IslandEventBus.updateBattery(pct, plugged)
-                    if (justPluggedIn && uiSettings.enabledIntegrations.contains("Charging")) {
-                        lastActivityElapsedMs = SystemClock.elapsedRealtime()
-                        emitTimedTransient(IslandEvent.Charging(pct, true), durationMs = 3_200L)
-                    }
+                    handleBatteryBroadcast(intent)
                 }
                 Intent.ACTION_POWER_CONNECTED -> {
                     lastBatteryPlugged = true
-                    val pct = readBatteryPercentFallback()
-                    IslandEventBus.updateBattery(pct, true)
+                    val event = buildChargingEvent(readBatteryPercentFallback(), true, voltageMv = 0)
+                    IslandEventBus.updateBattery(event.batteryPercent, true)
                     if (uiSettings.enabledIntegrations.contains("Charging")) {
                         lastActivityElapsedMs = SystemClock.elapsedRealtime()
-                        emitTimedTransient(IslandEvent.Charging(pct, true), durationMs = 3_200L)
+                        emitTimedTransient(event, durationMs = 3_500L)
                     }
                 }
                 Intent.ACTION_POWER_DISCONNECTED -> {
                     lastBatteryPlugged = false
-                    val pct = readBatteryPercentFallback()
-                    IslandEventBus.updateBattery(pct, false)
+                    IslandEventBus.updateBattery(readBatteryPercentFallback(), false)
                 }
                 BluetoothDevice.ACTION_ACL_CONNECTED,
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
@@ -177,9 +178,74 @@ class IslandAccessibilityService : AccessibilityService() {
                         @SuppressLint("MissingPermission")
                         val name = runCatching { device?.name }.getOrNull().orEmpty().ifBlank { "Bluetooth device" }
                         val connected = intent.action == BluetoothDevice.ACTION_ACL_CONNECTED
+                        val btBattery = if (connected) readBluetoothBatteryLevel(device) else null
                         lastActivityElapsedMs = SystemClock.elapsedRealtime()
-                        emitTimedTransient(IslandEvent.Bluetooth(name, connected), durationMs = 2_800L)
+                        emitTimedTransient(
+                            IslandEvent.Bluetooth(deviceName = name, connected = connected, batteryPercent = btBattery),
+                            durationMs = 3_200L
+                        )
                     }
+                }
+                ACTION_BT_BATTERY_LEVEL_CHANGED -> {
+                    if (uiSettings.enabledIntegrations.contains("Bluetooth") &&
+                        PermissionChecker.isNearbyDevicesGranted(this@IslandAccessibilityService)
+                    ) {
+                        val device = getBluetoothDeviceExtra(intent)
+                        val level = intent.getIntExtra(EXTRA_BT_BATTERY_LEVEL, -1)
+                        if (device != null && level in 0..100) {
+                            @SuppressLint("MissingPermission")
+                            val name = runCatching { device.name }.getOrNull().orEmpty().ifBlank { "Bluetooth device" }
+                            emitTimedTransient(
+                                IslandEvent.Bluetooth(deviceName = name, connected = true, batteryPercent = level),
+                                durationMs = 2_800L
+                            )
+                        }
+                    }
+                }
+                AudioManager.RINGER_MODE_CHANGED_ACTION -> {
+                    if (!receiversWarmedUp) return
+                    val mode = audioManager?.ringerMode ?: return
+                    if (mode == lastRingerMode) return
+                    lastRingerMode = mode
+                    val (kind, label) = when (mode) {
+                        AudioManager.RINGER_MODE_SILENT -> SystemFeedbackKind.SILENT to "Silent"
+                        AudioManager.RINGER_MODE_VIBRATE -> SystemFeedbackKind.VIBRATE to "Vibrate"
+                        else -> SystemFeedbackKind.RING to "Ring"
+                    }
+                    emitTimedTransient(IslandEvent.SystemFeedback(kind = kind, label = label), durationMs = 2_000L)
+                }
+                NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED -> {
+                    if (!receiversWarmedUp) return
+                    val filter = notificationManager?.currentInterruptionFilter ?: return
+                    if (filter == lastDndFilter) return
+                    lastDndFilter = filter
+                    val dndOn = filter != NotificationManager.INTERRUPTION_FILTER_ALL
+                    emitTimedTransient(
+                        IslandEvent.SystemFeedback(
+                            kind = if (dndOn) SystemFeedbackKind.DND_ON else SystemFeedbackKind.DND_OFF,
+                            label = if (dndOn) "DND On" else "DND Off"
+                        ),
+                        durationMs = 2_000L
+                    )
+                }
+                ACTION_VOLUME_CHANGED -> {
+                    if (!receiversWarmedUp) return
+                    val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
+                    if (streamType != AudioManager.STREAM_MUSIC) return
+                    val am = audioManager ?: return
+                    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val curVol = intent.getIntExtra(EXTRA_VOLUME_STREAM_VALUE, am.getStreamVolume(AudioManager.STREAM_MUSIC))
+                    if (curVol == lastMusicVolume) return
+                    lastMusicVolume = curVol
+                    val pct = ((curVol.toFloat() / maxVol.toFloat()) * 100f).toInt().coerceIn(0, 100)
+                    emitTimedTransient(
+                        IslandEvent.SystemFeedback(
+                            kind = SystemFeedbackKind.VOLUME,
+                            label = "Volume",
+                            levelPercent = pct
+                        ),
+                        durationMs = 2_000L
+                    )
                 }
             }
         }
@@ -190,7 +256,13 @@ class IslandAccessibilityService : AccessibilityService() {
         _isConnected.value = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        batteryManager = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         isDeviceLocked = keyguardManager?.isKeyguardLocked == true
+        lastRingerMode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+        lastDndFilter = notificationManager?.currentInterruptionFilter ?: NotificationManager.INTERRUPTION_FILTER_ALL
+        lastMusicVolume = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
         launcherPackages = InstalledAppsLoader.getDefaultLauncherPackages(this)
         lastActivityElapsedMs = SystemClock.elapsedRealtime()
 
@@ -203,6 +275,10 @@ class IslandAccessibilityService : AccessibilityService() {
             addAction(Intent.ACTION_POWER_DISCONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(ACTION_BT_BATTERY_LEVEL_CHANGED)
+            addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
+            addAction(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
+            addAction(ACTION_VOLUME_CHANGED)
         }
         val stickyBattery = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(systemEventsReceiver, filter, Context.RECEIVER_EXPORTED)
@@ -213,9 +289,14 @@ class IslandAccessibilityService : AccessibilityService() {
             val level = stickyBattery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
             val scale = stickyBattery.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
             val pct = if (level >= 0) ((level * 100f) / scale).toInt() else 0
-            val plugged = stickyBattery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
-            lastBatteryPlugged = plugged
-            IslandEventBus.updateBattery(pct, plugged)
+            lastBatteryPlugged = stickyBattery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+            IslandEventBus.updateBattery(pct, lastBatteryPlugged)
+        }
+
+        // Ignore initial sticky broadcasts for ringer/DND/volume feedback pills
+        serviceScope.launch {
+            delay(500L)
+            receiversWarmedUp = true
         }
 
         ensureOverlayAttached()
@@ -336,6 +417,59 @@ class IslandAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun handleBatteryBroadcast(intent: Intent) {
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+        val pct = if (level >= 0) ((level * 100f) / scale).toInt() else IslandEventBus.batteryPercent.value
+        val voltageMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
+        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+        val justPluggedIn = plugged && !lastBatteryPlugged
+        lastBatteryPlugged = plugged
+        IslandEventBus.updateBattery(pct, plugged)
+
+        if (justPluggedIn && uiSettings.enabledIntegrations.contains("Charging")) {
+            lastActivityElapsedMs = SystemClock.elapsedRealtime()
+            emitTimedTransient(buildChargingEvent(pct, true, voltageMv), durationMs = 3_500L)
+        }
+    }
+
+    private fun buildChargingEvent(percent: Int, charging: Boolean, voltageMv: Int): IslandEvent.Charging {
+        val bm = batteryManager
+        var wattage: Float? = null
+        if (charging && bm != null) {
+            val rawCurrent = runCatching { bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) }.getOrDefault(0)
+            val currentMa = if (abs(rawCurrent) > 10_000) abs(rawCurrent) / 1000f else abs(rawCurrent).toFloat()
+            val effVoltageV = if (voltageMv > 0) voltageMv / 1000f else 4.2f
+            val watts = (currentMa / 1000f) * effVoltageV
+            if (watts in 1f..200f) {
+                wattage = watts
+            }
+        }
+        val etaMinutes = if (charging && bm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val ms = runCatching { bm.computeChargeTimeRemaining() }.getOrDefault(-1L)
+            if (ms > 0L) (ms / 60_000L).toInt().coerceAtLeast(1) else null
+        } else {
+            null
+        }
+        val isFast = (wattage != null && wattage >= 15f) || voltageMv >= 5_500
+        return IslandEvent.Charging(
+            batteryPercent = percent.coerceIn(0, 100),
+            isCharging = charging,
+            wattageWatts = wattage,
+            isFastCharge = isFast,
+            timeRemainingMinutes = etaMinutes
+        )
+    }
+
+    private fun readBluetoothBatteryLevel(device: BluetoothDevice?): Int? {
+        if (device == null) return null
+        return runCatching {
+            val method = device.javaClass.getMethod("getBatteryLevel")
+            val level = method.invoke(device) as? Int ?: -1
+            level.takeIf { it in 0..100 }
+        }.getOrNull()
+    }
+
     private fun emitTimedTransient(event: IslandEvent, durationMs: Long) {
         IslandEventBus.emitTransient(event)
         scheduleTransientClear(event, durationMs)
@@ -345,7 +479,6 @@ class IslandAccessibilityService : AccessibilityService() {
         transientClearJob?.cancel()
         transientClearJob = serviceScope.launch {
             delay(durationMs)
-            // Never auto-dismiss while the user has the notification expanded or is typing a reply
             if (uiIslandState != IslandState.EXPANDED && !uiReplyFocused) {
                 IslandEventBus.clearTransientIfMatches(event)
             }
@@ -383,9 +516,9 @@ class IslandAccessibilityService : AccessibilityService() {
         } else {
             uiReplyFocused = false
             uiIslandState = newState
-            // Allow spring collapse animation to finish before shrinking WindowManager bounds
+            // Allow extra-bouncy closing recoil (dampingRatio 0.65f) to finish before shrinking bounds
             shrinkWindowJob = serviceScope.launch {
-                delay(320L)
+                delay(520L)
                 if (uiIslandState != IslandState.EXPANDED) {
                     updateOverlayLayout(forceExpandedBounds = false)
                 }
@@ -411,9 +544,13 @@ class IslandAccessibilityService : AccessibilityService() {
                 val idleWidth = (settings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(64, 210)
                 val idleHeight = (34 + profile.capsuleHeightDeltaDp).coerceIn(22, 58)
                 val expandedWidth = (displayWidthDp - 32.dp).coerceAtLeast(280.dp)
+                val isExp = uiIslandState == IslandState.EXPANDED
 
+                // Transparent overshoot padding keeps bouncy spring edges unclipped at all times
                 Box(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp, bottom = if (isExp) 36.dp else 14.dp),
                     contentAlignment = Alignment.TopCenter
                 ) {
                     IslandPillView(
@@ -423,6 +560,7 @@ class IslandAccessibilityService : AccessibilityService() {
                         idleHeightDp = idleHeight,
                         expandedCornerRadiusDp = settings.expandedCardCornerRadiusDp,
                         expandedWidthDp = expandedWidth,
+                        bounceIntensity = settings.bounceIntensity,
                         outlineEnabled = settings.outlineEnabled,
                         outlineThicknessDp = settings.outlineThicknessDp,
                         outlineColorHex = settings.outlineColorHex,
@@ -521,6 +659,16 @@ class IslandAccessibilityService : AccessibilityService() {
             is IslandEvent.OngoingTimer -> runCatching { event.contentIntent?.send() }
             is IslandEvent.Download -> runCatching { event.contentIntent?.send() }
             is IslandEvent.Call -> runCatching { event.contentIntent?.send() }
+            is IslandEvent.ScreenRecording -> runCatching { event.contentIntent?.send() }
+            is IslandEvent.Hotspot -> {
+                val sent = event.contentIntent?.let { runCatching { it.send() }.isSuccess } ?: false
+                if (!sent) {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                }
+            }
+            is IslandEvent.Navigation -> runCatching { event.contentIntent?.send() }
             else -> Unit
         }
     }
@@ -531,6 +679,8 @@ class IslandAccessibilityService : AccessibilityService() {
             is IslandEvent.OngoingTimer -> IslandEventBus.dismissNotificationByKey(event.key)
             is IslandEvent.Download -> IslandEventBus.dismissNotificationByKey(event.key)
             is IslandEvent.Call -> IslandEventBus.dismissNotificationByKey(event.key)
+            is IslandEvent.ScreenRecording -> IslandEventBus.dismissNotificationByKey(event.key)
+            is IslandEvent.Navigation -> IslandEventBus.dismissNotificationByKey(event.key)
             else -> IslandEventBus.clearTransientIfMatches(event)
         }
     }
@@ -570,7 +720,8 @@ class IslandAccessibilityService : AccessibilityService() {
 
         val alignment = HorizontalAlignment.fromName(profile.horizontalAlignment)
         val horizontalOffsetPx = dp(profile.horizontalOffsetDp.toFloat())
-        val verticalOffsetPx = dp(profile.verticalOffsetDp.toFloat()) // Allows negative y down to -120.dp!
+        val verticalOffsetPx = dp(profile.verticalOffsetDp.toFloat())
+        val topPaddingPx = dp(10f)
 
         val windowWidthPx: Int
         val windowHeightPx: Int
@@ -578,27 +729,28 @@ class IslandAccessibilityService : AccessibilityService() {
         val yPx: Int
 
         if (expandedBounds) {
-            windowWidthPx = (displayWidthPx - dp(32f)).coerceAtLeast(dp(280f))
+            // Full screen width so extra-bouncy horizontal overshoot (dampingRatio 0.52f) NEVER clips
+            windowWidthPx = displayWidthPx
             windowHeightPx = WindowManager.LayoutParams.WRAP_CONTENT
             xPx = 0
             val cardPos = ExpandedCardPosition.fromName(profile.expandedCardPosition)
             yPx = if (cardPos == ExpandedCardPosition.BELOW_STATUS_BAR) {
-                getStatusBarHeightPx() + dp(8f)
+                getStatusBarHeightPx() + dp(8f) - topPaddingPx
             } else {
-                (dp(6f) + verticalOffsetPx).coerceAtLeast(dp(4f))
+                (dp(6f) + verticalOffsetPx - topPaddingPx)
             }
         } else {
             val baseWidthDp = (uiSettings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(64, 210)
             val baseHeightDp = (34 + profile.capsuleHeightDeltaDp).coerceIn(22, 58)
-            windowWidthPx = dp(maxOf(baseWidthDp + 24, 232).toFloat())
-            windowHeightPx = dp((baseHeightDp + 24).coerceAtLeast(60).toFloat())
+            windowWidthPx = dp(maxOf(baseWidthDp + 68, 268).toFloat())
+            windowHeightPx = dp((baseHeightDp + 38).coerceAtLeast(72).toFloat())
             val alignOffset = when (alignment) {
                 HorizontalAlignment.LEFT -> -((displayWidthPx - windowWidthPx) / 2) + dp(8f)
                 HorizontalAlignment.CENTRE -> 0
                 HorizontalAlignment.RIGHT -> ((displayWidthPx - windowWidthPx) / 2) - dp(8f)
             }
             xPx = alignOffset + horizontalOffsetPx
-            yPx = verticalOffsetPx
+            yPx = verticalOffsetPx - topPaddingPx
         }
 
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -674,8 +826,7 @@ class IslandAccessibilityService : AccessibilityService() {
     }
 
     private fun readBatteryPercentFallback(): Int {
-        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-        val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        val pct = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
         return if (pct in 0..100) pct else IslandEventBus.batteryPercent.value
     }
 
@@ -691,6 +842,12 @@ class IslandAccessibilityService : AccessibilityService() {
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
+        private const val ACTION_BT_BATTERY_LEVEL_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
+        private const val EXTRA_BT_BATTERY_LEVEL = "android.bluetooth.device.extra.BATTERY_LEVEL"
+        private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+        private const val EXTRA_VOLUME_STREAM_VALUE = "android.media.EXTRA_VOLUME_STREAM_VALUE"
+
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 

@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.expressiveisland.app.model.BounceIntensity
 import com.expressiveisland.app.model.IslandSettings
 import com.expressiveisland.app.service.IslandEventBus
 import com.expressiveisland.app.ui.components.CapsuleOutlineBadge
@@ -100,6 +101,7 @@ fun AppearanceScreen(
     onBack: () -> Unit,
     onToggleAlwaysOnCapsule: (Boolean) -> Unit,
     onCapsuleWidthChange: (Int) -> Unit,
+    onBounceIntensityChange: (BounceIntensity) -> Unit,
     onToggleOutline: (Boolean) -> Unit,
     onOutlineThicknessChange: (Int) -> Unit,
     onOutlineColorChange: (String) -> Unit,
@@ -115,15 +117,9 @@ fun AppearanceScreen(
 
     var isPlayingSample by remember { mutableStateOf(false) }
     var sampleProgress by remember { mutableFloatStateOf(0.50f) }
-    var mediaTickerMs by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(liveMedia, isPlayingSample) {
-        if (liveMedia != null) {
-            while (liveMedia?.isPlaying == true) {
-                mediaTickerMs = android.os.SystemClock.elapsedRealtime()
-                delay(250L)
-            }
-        } else {
+        if (liveMedia == null) {
             while (isPlayingSample) {
                 delay(100L)
                 sampleProgress = (sampleProgress + 0.004f).let { if (it > 1f) 0f else it }
@@ -247,6 +243,7 @@ fun AppearanceScreen(
                                             highlightColor = highlightColor,
                                             contentAlpha = previewAlpha.contentAlpha,
                                             effectAlpha = previewAlpha.effectAlpha,
+                                            bounceIntensity = settings.bounceIntensity,
                                             onClick = {
                                                 elapsedIdleMs = 0L
                                                 previewState = if (previewState == CapsulePreviewState.UNLOCK) {
@@ -325,6 +322,13 @@ fun AppearanceScreen(
                                     )
                                 }
                             }
+                        }
+
+                        item {
+                            BounceIntensityCard(
+                                selected = settings.bounceIntensity,
+                                onSelect = onBounceIntensityChange
+                            )
                         }
 
                         item {
@@ -521,6 +525,13 @@ fun AppearanceScreen(
                                 }
                             }
                         }
+
+                        item {
+                            BounceIntensityCard(
+                                selected = settings.bounceIntensity,
+                                onSelect = onBounceIntensityChange
+                            )
+                        }
                     }
                 }
             }
@@ -628,6 +639,77 @@ private fun formatSeconds(seconds: Int): String {
     val m = seconds / 60
     val s = seconds % 60
     return "$m:${s.toString().padStart(2, '0')}"
+}
+
+@Composable
+private fun BounceIntensityCard(
+    selected: BounceIntensity,
+    onSelect: (BounceIntensity) -> Unit
+) {
+    val palette = IslandTheme.palette
+    val entries = BounceIntensity.entries
+    val selectedIndex = entries.indexOf(selected).coerceIn(0, entries.lastIndex)
+
+    IslandCard {
+        Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Bounce Intensity",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = selected.displayName,
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = palette.accentSoft
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = selected.description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textSecondary
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            IslandDottedSlider(
+                value = selectedIndex.toFloat(),
+                valueRange = 0f..entries.lastIndex.toFloat(),
+                steps = 1,
+                onValueChange = { raw ->
+                    val idx = raw.roundToInt().coerceIn(0, entries.lastIndex)
+                    onSelect(entries[idx])
+                }
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                entries.forEach { level ->
+                    val active = level == selected
+                    Text(
+                        text = level.displayName,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            fontSize = 12.sp
+                        ),
+                        color = if (active) palette.accent else palette.textSecondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelect(level) }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+    }
 }
 
 private fun parseHexColor(hex: String): Color =

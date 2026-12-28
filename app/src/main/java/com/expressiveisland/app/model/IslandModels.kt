@@ -75,6 +75,41 @@ enum class ExpandedCardPosition(val displayName: String) {
     }
 }
 
+enum class BounceIntensity(
+    val displayName: String,
+    val openDampingRatio: Float,
+    val closeDampingRatio: Float,
+    val contentDampingRatio: Float,
+    val description: String
+) {
+    SUBTLE(
+        displayName = "Subtle",
+        openDampingRatio = 0.80f,
+        closeDampingRatio = 0.85f,
+        contentDampingRatio = 0.78f,
+        description = "Gentle, restrained motion with minimal overshoot."
+    ),
+    SNAPPY(
+        displayName = "Snappy",
+        openDampingRatio = 0.64f,
+        closeDampingRatio = 0.74f,
+        contentDampingRatio = 0.66f,
+        description = "Crisp elastic bounce inspired by Pixel springs."
+    ),
+    EXTRA_BOUNCY(
+        displayName = "Extra Bouncy",
+        openDampingRatio = 0.52f,
+        closeDampingRatio = 0.65f,
+        contentDampingRatio = 0.55f,
+        description = "Lively oversized overshoot with tight recoil."
+    );
+
+    companion object {
+        fun fromName(name: String?): BounceIntensity =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: EXTRA_BOUNCY
+    }
+}
+
 @Serializable
 data class DisplayProfileConfig(
     val enabled: Boolean = true,
@@ -106,6 +141,7 @@ data class IslandSettings(
     val animatedHighlight: Boolean = false,
     val highlightColorHex: String = "#4285FF",
     val expandedCardCornerRadiusDp: Int = 48,
+    val bounceIntensity: BounceIntensity = BounceIntensity.EXTRA_BOUNCY,
     val portraitConfig: DisplayProfileConfig = DisplayProfileConfig(enabled = true),
     val landscapeConfig: DisplayProfileConfig = DisplayProfileConfig(enabled = false),
     val compatibilityShortcutPackages: Set<String> = emptySet(),

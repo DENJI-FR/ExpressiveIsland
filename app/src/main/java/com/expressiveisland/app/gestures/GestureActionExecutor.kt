@@ -218,7 +218,17 @@ object GestureActionExecutor {
         }
     }
 
+    enum class HapticKind {
+        CLICK,
+        DOUBLE_CLICK,
+        LONG_PRESS
+    }
+
     fun triggerHaptic(context: Context, isLongPress: Boolean = false) {
+        triggerHaptic(context, if (isLongPress) HapticKind.LONG_PRESS else HapticKind.CLICK)
+    }
+
+    fun triggerHaptic(context: Context, kind: HapticKind) {
         val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
             vm?.defaultVibrator
@@ -230,19 +240,18 @@ object GestureActionExecutor {
         if (!vibrator.hasVibrator()) return
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val effectId = if (isLongPress) {
-                    VibrationEffect.EFFECT_HEAVY_CLICK
-                } else {
-                    VibrationEffect.EFFECT_CLICK
+                val effectId = when (kind) {
+                    HapticKind.CLICK -> VibrationEffect.EFFECT_CLICK
+                    HapticKind.DOUBLE_CLICK -> VibrationEffect.EFFECT_DOUBLE_CLICK
+                    HapticKind.LONG_PRESS -> VibrationEffect.EFFECT_HEAVY_CLICK
                 }
                 vibrator.vibrate(VibrationEffect.createPredefined(effectId))
             } else {
-                vibrator.vibrate(
-                    VibrationEffect.createOneShot(
-                        if (isLongPress) 35L else 18L,
-                        VibrationEffect.DEFAULT_AMPLITUDE
-                    )
-                )
+                when (kind) {
+                    HapticKind.CLICK -> vibrator.vibrate(VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE))
+                    HapticKind.DOUBLE_CLICK -> vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0L, 18L, 55L, 18L), -1))
+                    HapticKind.LONG_PRESS -> vibrator.vibrate(VibrationEffect.createOneShot(35L, VibrationEffect.DEFAULT_AMPLITUDE))
+                }
             }
         }
     }

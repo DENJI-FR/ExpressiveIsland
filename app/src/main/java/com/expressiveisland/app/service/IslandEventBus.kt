@@ -20,6 +20,27 @@ enum class IslandState {
     EXPANDED
 }
 
+enum class NavDirection {
+    LEFT,
+    RIGHT,
+    UTURN,
+    STRAIGHT
+}
+
+enum class SystemFeedbackKind {
+    SILENT,
+    VIBRATE,
+    RING,
+    DND_ON,
+    DND_OFF,
+    VOLUME
+}
+
+data class NotificationActionItem(
+    val title: String,
+    val pendingIntent: PendingIntent
+)
+
 data class RemoteInputReplyAction(
     val label: String,
     val pendingIntent: PendingIntent,
@@ -46,7 +67,9 @@ sealed interface IslandEvent {
         val postedAtMs: Long = System.currentTimeMillis()
     ) : IslandEvent {
         val senderInitial: String
-            get() = title.trim().firstOrNull()?.uppercase() ?: appName.trim().firstOrNull()?.uppercase() ?: "•"
+            get() = title.trim().firstOrNull()?.uppercase()
+                ?: appName.trim().firstOrNull()?.uppercase()
+                ?: "•"
     }
 
     data class OngoingTimer(
@@ -55,6 +78,9 @@ sealed interface IslandEvent {
         val title: String,
         val baseEpochMs: Long,
         val countDown: Boolean,
+        val isPaused: Boolean = false,
+        val pauseResumeAction: NotificationActionItem? = null,
+        val stopAction: NotificationActionItem? = null,
         val contentIntent: PendingIntent? = null
     ) : IslandEvent
 
@@ -80,6 +106,8 @@ sealed interface IslandEvent {
         val statusText: String,
         val isIncoming: Boolean,
         val icon: Bitmap? = null,
+        val answerAction: NotificationActionItem? = null,
+        val declineAction: NotificationActionItem? = null,
         val contentIntent: PendingIntent? = null
     ) : IslandEvent
 
@@ -104,12 +132,51 @@ sealed interface IslandEvent {
     data class Charging(
         val batteryPercent: Int,
         val isCharging: Boolean,
+        val wattageWatts: Float? = null,
+        val isFastCharge: Boolean = false,
+        val timeRemainingMinutes: Int? = null,
         val timestampMs: Long = SystemClock.elapsedRealtime()
     ) : IslandEvent
 
     data class Bluetooth(
         val deviceName: String,
         val connected: Boolean,
+        val batteryPercent: Int? = null,
+        val timestampMs: Long = SystemClock.elapsedRealtime()
+    ) : IslandEvent
+
+    data class ScreenRecording(
+        val key: String,
+        val packageName: String,
+        val title: String,
+        val startEpochMs: Long,
+        val stopAction: NotificationActionItem? = null,
+        val contentIntent: PendingIntent? = null
+    ) : IslandEvent
+
+    data class Hotspot(
+        val key: String,
+        val packageName: String,
+        val title: String,
+        val detailText: String,
+        val contentIntent: PendingIntent? = null
+    ) : IslandEvent
+
+    data class Navigation(
+        val key: String,
+        val packageName: String,
+        val direction: NavDirection,
+        val distanceText: String,
+        val instruction: String,
+        val etaText: String,
+        val exitAction: NotificationActionItem? = null,
+        val contentIntent: PendingIntent? = null
+    ) : IslandEvent
+
+    data class SystemFeedback(
+        val kind: SystemFeedbackKind,
+        val label: String,
+        val levelPercent: Int? = null,
         val timestampMs: Long = SystemClock.elapsedRealtime()
     ) : IslandEvent
 }
@@ -129,6 +196,15 @@ object IslandEventBus {
 
     private val _activeCall = MutableStateFlow<IslandEvent.Call?>(null)
     val activeCall: StateFlow<IslandEvent.Call?> = _activeCall.asStateFlow()
+
+    private val _activeScreenRecording = MutableStateFlow<IslandEvent.ScreenRecording?>(null)
+    val activeScreenRecording: StateFlow<IslandEvent.ScreenRecording?> = _activeScreenRecording.asStateFlow()
+
+    private val _activeNavigation = MutableStateFlow<IslandEvent.Navigation?>(null)
+    val activeNavigation: StateFlow<IslandEvent.Navigation?> = _activeNavigation.asStateFlow()
+
+    private val _activeHotspot = MutableStateFlow<IslandEvent.Hotspot?>(null)
+    val activeHotspot: StateFlow<IslandEvent.Hotspot?> = _activeHotspot.asStateFlow()
 
     private val _activeTimer = MutableStateFlow<IslandEvent.OngoingTimer?>(null)
     val activeTimer: StateFlow<IslandEvent.OngoingTimer?> = _activeTimer.asStateFlow()
@@ -181,15 +257,24 @@ object IslandEventBus {
 
     fun dismissNotificationByKey(key: String) {
         notificationDismissCallback?.invoke(key)
-        clearCallIfKey(key)
-        clearTimerIfKey(key)
-        clearDownloadIfKey(key)
-        clearNotificationIfKey(key)
+        clearAllForKey(key)
+    }
+
+    fun clearAllForKey(key: String) {
+        var changed = false
+        if (_activeCall.value?.key == key) { _activeCall.value = null; changed = true }
+        if (_activeScreenRecording.value?.key == key) { _activeScreenRecording.value = null; changed = true }
+        if (_activeNavigation.value?.key == key) { _activeNavigation.value = null; changed = true }
+        if (_activeHotspot.value?.key == key) { _activeHotspot.value = null; changed = true }
+        if (_activeTimer.value?.key == key) { _activeTimer.value = null; changed = true }
+        if (_activeDownload.value?.key == key) { _activeDownload.value = null; changed = true }
+        if (_latestNotification.value?.key == key) { _latestNotification.value = null; changed = true }
         val transient = _transientEvent.value
         if (transient is IslandEvent.Notification && transient.key == key) {
             _transientEvent.value = null
-            recomputeCurrentEvent()
+            changed = true
         }
+        if (changed) recomputeCurrentEvent()
     }
 
     fun sendInlineReply(
@@ -252,11 +337,19 @@ object IslandEventBus {
         recomputeCurrentEvent()
     }
 
-    fun clearCallIfKey(key: String) {
-        if (_activeCall.value?.key == key) {
-            _activeCall.value = null
-            recomputeCurrentEvent()
-        }
+    fun setActiveScreenRecording(recording: IslandEvent.ScreenRecording?) {
+        _activeScreenRecording.value = recording
+        recomputeCurrentEvent()
+    }
+
+    fun setActiveNavigation(navigation: IslandEvent.Navigation?) {
+        _activeNavigation.value = navigation
+        recomputeCurrentEvent()
+    }
+
+    fun setActiveHotspot(hotspot: IslandEvent.Hotspot?) {
+        _activeHotspot.value = hotspot
+        recomputeCurrentEvent()
     }
 
     fun setActiveTimer(timer: IslandEvent.OngoingTimer?) {
@@ -264,35 +357,14 @@ object IslandEventBus {
         recomputeCurrentEvent()
     }
 
-    fun clearTimerIfKey(key: String) {
-        if (_activeTimer.value?.key == key) {
-            _activeTimer.value = null
-            recomputeCurrentEvent()
-        }
-    }
-
     fun setActiveDownload(download: IslandEvent.Download?) {
         _activeDownload.value = download
         recomputeCurrentEvent()
     }
 
-    fun clearDownloadIfKey(key: String) {
-        if (_activeDownload.value?.key == key) {
-            _activeDownload.value = null
-            recomputeCurrentEvent()
-        }
-    }
-
     fun setLatestNotification(notification: IslandEvent.Notification?) {
         _latestNotification.value = notification
         recomputeCurrentEvent()
-    }
-
-    fun clearNotificationIfKey(key: String) {
-        if (_latestNotification.value?.key == key) {
-            _latestNotification.value = null
-            recomputeCurrentEvent()
-        }
     }
 
     fun setMediaSession(controller: MediaController?, playback: IslandEvent.MediaPlayback?) {
@@ -302,11 +374,14 @@ object IslandEventBus {
     }
 
     private fun activeCandidates(): List<Pair<String, IslandEvent>> {
-        val list = ArrayList<Pair<String, IslandEvent>>(5)
+        val list = ArrayList<Pair<String, IslandEvent>>(8)
         _activeCall.value?.let { list.add("call:${it.key}" to it) }
+        _activeScreenRecording.value?.let { list.add("rec:${it.key}" to it) }
+        _activeNavigation.value?.let { list.add("nav:${it.key}" to it) }
         _activeMedia.value?.let { list.add("media:${it.packageName}" to it) }
         _activeTimer.value?.let { list.add("timer:${it.key}" to it) }
         _activeDownload.value?.let { list.add("download:${it.key}" to it) }
+        _activeHotspot.value?.let { list.add("hotspot:${it.key}" to it) }
         _latestNotification.value?.let { list.add("notif:${it.key}" to it) }
         return list
     }
@@ -349,15 +424,21 @@ object IslandEventBus {
         }
 
         val call = _activeCall.value
+        val recording = _activeScreenRecording.value
+        val nav = _activeNavigation.value
         val media = _activeMedia.value
         val timer = _activeTimer.value
         val download = _activeDownload.value
+        val hotspot = _activeHotspot.value
 
         val chosen = when {
             call != null -> call
+            recording != null -> recording
+            nav != null -> nav
             media != null && media.isPlaying -> media
             timer != null -> timer
             download != null -> download
+            hotspot != null -> hotspot
             media != null -> media
             else -> IslandEvent.Idle
         }

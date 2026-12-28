@@ -19,11 +19,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Screenshot
 import androidx.compose.material.icons.rounded.Shield
@@ -336,7 +336,7 @@ private fun GesturePickerRow(
 
 private fun actionIcon(action: GestureAction): ImageVector = when (action) {
     GestureAction.EXPAND_COLLAPSE -> Icons.Rounded.UnfoldMore
-    GestureAction.OPEN_SOURCE_APP -> Icons.Rounded.OpenInNew
+    GestureAction.OPEN_SOURCE_APP -> Icons.AutoMirrored.Rounded.OpenInNew
     GestureAction.PLAY_PAUSE_MEDIA -> Icons.Rounded.PlayArrow
     GestureAction.NEXT_TRACK -> Icons.Rounded.SkipNext
     GestureAction.TOGGLE_FLASHLIGHT -> Icons.Rounded.FlashlightOn

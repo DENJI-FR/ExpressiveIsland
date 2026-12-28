@@ -34,6 +34,7 @@ class IslandNotificationListenerService : NotificationListenerService() {
     private var mediaSessionManager: MediaSessionManager? = null
     private var trackedController: MediaController? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val distanceRegex = Regex("""(\d+(?:\.\d+)?\s*(?:km|m|mi|ft))""", RegexOption.IGNORE_CASE)
 
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
         bindBestMediaController(controllers)
@@ -94,71 +95,140 @@ class IslandNotificationListenerService : NotificationListenerService() {
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
         val text = bigText.ifBlank { extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty() }
+        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
         val appName = resolveAppName(sbn.packageName)
         val iconBitmap = extractNotificationIcon(notification)
+        val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        val actions = extractActions(notification)
 
-        // 1. Incoming / ongoing call detection
+        // 1. Incoming / ongoing call detection with real Answer & Decline PendingIntents
         if (isCallNotification(notification)) {
             val caller = title.ifBlank { appName }
-            val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
-            val statusText = text.ifBlank { if (isOngoing) "Ongoing call" else "Incoming call" }
-            val callEvent = IslandEvent.Call(
-                key = sbn.key,
-                packageName = sbn.packageName,
-                callerName = caller,
-                statusText = statusText,
-                isIncoming = !isOngoing,
-                icon = iconBitmap,
-                contentIntent = notification.contentIntent
+            val isIncoming = !isOngoing || actions.any {
+                it.title.contains("answer", ignoreCase = true) ||
+                    it.title.contains("accept", ignoreCase = true)
+            }
+            val answerAction = findAction(actions, "answer", "accept", "pick up")
+            val declineAction = findAction(actions, "decline", "reject", "hang up", "end", "dismiss")
+            val statusText = text.ifBlank { if (isIncoming) "Incoming call" else "Ongoing call" }
+            IslandEventBus.setActiveCall(
+                IslandEvent.Call(
+                    key = sbn.key,
+                    packageName = sbn.packageName,
+                    callerName = caller,
+                    statusText = statusText,
+                    isIncoming = isIncoming,
+                    icon = iconBitmap,
+                    answerAction = answerAction,
+                    declineAction = declineAction,
+                    contentIntent = notification.contentIntent
+                )
             )
-            IslandEventBus.setActiveCall(callEvent)
             return
         }
 
-        // 2. Ongoing timer / stopwatch / alarm detection
+        // 2. Screen recording detection
+        if (isOngoing && isScreenRecordingNotification(sbn.packageName, title, text)) {
+            val stopAction = findAction(actions, "stop", "end")
+            val startEpoch = notification.`when`.takeIf { it > 0L } ?: System.currentTimeMillis()
+            IslandEventBus.setActiveScreenRecording(
+                IslandEvent.ScreenRecording(
+                    key = sbn.key,
+                    packageName = sbn.packageName,
+                    title = title.ifBlank { "Screen recording" },
+                    startEpochMs = startEpoch,
+                    stopAction = stopAction,
+                    contentIntent = notification.contentIntent
+                )
+            )
+            return
+        }
+
+        // 3. Turn-by-turn navigation detection (Google Maps / Waze / CATEGORY_NAVIGATION)
+        if (isOngoing && isNavigationNotification(sbn.packageName, notification, title, text)) {
+            val combined = "$title $text"
+            val distance = distanceRegex.find(title)?.value
+                ?: distanceRegex.find(text)?.value
+                ?: subText.ifBlank { "Nav" }
+            val direction = detectNavDirection(combined)
+            val exitAction = findAction(actions, "exit", "stop", "end")
+            IslandEventBus.setActiveNavigation(
+                IslandEvent.Navigation(
+                    key = sbn.key,
+                    packageName = sbn.packageName,
+                    direction = direction,
+                    distanceText = distance,
+                    instruction = title.ifBlank { text },
+                    etaText = subText.ifBlank { text },
+                    exitAction = exitAction,
+                    contentIntent = notification.contentIntent
+                )
+            )
+            return
+        }
+
+        // 4. Hotspot / Tethering indicator
+        if (isOngoing && isHotspotNotification(sbn.packageName, title, text)) {
+            IslandEventBus.setActiveHotspot(
+                IslandEvent.Hotspot(
+                    key = sbn.key,
+                    packageName = sbn.packageName,
+                    title = title.ifBlank { "Hotspot active" },
+                    detailText = text.ifBlank { "Tap to manage tethering" },
+                    contentIntent = notification.contentIntent
+                )
+            )
+            return
+        }
+
+        // 5. Ongoing timer / stopwatch / alarm detection with Pause/Resume & Stop actions
         if (isTimerNotification(sbn.packageName, notification, title, text)) {
             val countDown = extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false)
             val baseEpoch = notification.`when`.takeIf { it > 0L } ?: System.currentTimeMillis()
-            val timerEvent = IslandEvent.OngoingTimer(
-                key = sbn.key,
-                packageName = sbn.packageName,
-                title = title.ifBlank { "Timer" },
-                baseEpochMs = baseEpoch,
-                countDown = countDown,
-                contentIntent = notification.contentIntent
+            val pauseResume = findAction(actions, "pause", "resume", "start")
+            val stop = findAction(actions, "stop", "delete", "reset", "dismiss", "cancel")
+            val isPaused = pauseResume?.title?.contains("resume", ignoreCase = true) == true ||
+                text.contains("paused", ignoreCase = true)
+            IslandEventBus.setActiveTimer(
+                IslandEvent.OngoingTimer(
+                    key = sbn.key,
+                    packageName = sbn.packageName,
+                    title = title.ifBlank { "Timer" },
+                    baseEpochMs = baseEpoch,
+                    countDown = countDown,
+                    isPaused = isPaused,
+                    pauseResumeAction = pauseResume,
+                    stopAction = stop,
+                    contentIntent = notification.contentIntent
+                )
             )
-            IslandEventBus.setActiveTimer(timerEvent)
             return
         }
 
-        // 3. Download / progress notification detection
+        // 6. Live Download / File Transfer progress (Chrome, Play Store, APK, Bluetooth OPP)
         val maxProgress = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
         val progress = extras.getInt(Notification.EXTRA_PROGRESS, 0)
         val indeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
-        val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
         if (isOngoing && (maxProgress > 0 || indeterminate) &&
-            (notification.category == Notification.CATEGORY_PROGRESS ||
-                "$title $text".contains("download", ignoreCase = true) ||
-                "$title $text".contains("upload", ignoreCase = true) ||
-                "$title $text".contains("install", ignoreCase = true) ||
-                "$title $text".contains("updating", ignoreCase = true))
+            isDownloadNotification(sbn.packageName, notification, title, text)
         ) {
-            val downloadEvent = IslandEvent.Download(
-                key = sbn.key,
-                packageName = sbn.packageName,
-                title = title.ifBlank { appName },
-                text = text,
-                progress = progress,
-                maxProgress = maxProgress,
-                indeterminate = indeterminate,
-                icon = iconBitmap,
-                contentIntent = notification.contentIntent
+            IslandEventBus.setActiveDownload(
+                IslandEvent.Download(
+                    key = sbn.key,
+                    packageName = sbn.packageName,
+                    title = title.ifBlank { appName },
+                    text = text.ifBlank { subText },
+                    progress = progress,
+                    maxProgress = maxProgress,
+                    indeterminate = indeterminate,
+                    icon = iconBitmap,
+                    contentIntent = notification.contentIntent
+                )
             )
-            IslandEventBus.setActiveDownload(downloadEvent)
             return
         }
 
-        // 4. Skip media style notifications (handled directly via MediaSessionManager)
+        // 7. Skip media notifications (handled directly via MediaSessionManager)
         if (notification.category == Notification.CATEGORY_TRANSPORT ||
             extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
         ) {
@@ -166,15 +236,14 @@ class IslandNotificationListenerService : NotificationListenerService() {
             return
         }
 
-        // 5. Regular incoming notifications (with inline RemoteInput reply extraction!)
+        // 8. Regular incoming notifications (with RemoteInput inline reply extraction)
         if (title.isBlank() && text.isBlank()) return
-        val activeNotif = ActiveIslandNotification(
+        _latestActivity.value = ActiveIslandNotification(
             packageName = sbn.packageName,
             title = title,
             text = text,
             postedAtMs = sbn.postTime
         )
-        _latestActivity.value = activeNotif
 
         val replyAction = extractReplyAction(notification)
         val notifEvent = IslandEvent.Notification(
@@ -198,11 +267,27 @@ class IslandNotificationListenerService : NotificationListenerService() {
         if (current != null && current.packageName == sbn.packageName) {
             _latestActivity.value = null
         }
-        IslandEventBus.clearCallIfKey(sbn.key)
-        IslandEventBus.clearTimerIfKey(sbn.key)
-        IslandEventBus.clearDownloadIfKey(sbn.key)
-        IslandEventBus.clearNotificationIfKey(sbn.key)
+        IslandEventBus.clearAllForKey(sbn.key)
         refreshActiveMediaSessions()
+    }
+
+    private fun extractActions(notification: Notification): List<NotificationActionItem> {
+        val raw = notification.actions ?: return emptyList()
+        return raw.mapNotNull { act ->
+            val intent = act.actionIntent ?: return@mapNotNull null
+            val label = act.title?.toString()?.trim().orEmpty()
+            if (label.isEmpty()) return@mapNotNull null
+            NotificationActionItem(label, intent)
+        }
+    }
+
+    private fun findAction(
+        actions: List<NotificationActionItem>,
+        vararg keywords: String
+    ): NotificationActionItem? {
+        return actions.firstOrNull { item ->
+            keywords.any { kw -> item.title.contains(kw, ignoreCase = true) }
+        }
     }
 
     private fun extractReplyAction(notification: Notification): RemoteInputReplyAction? {
@@ -227,16 +312,8 @@ class IslandNotificationListenerService : NotificationListenerService() {
         val active = runCatching { activeNotifications }.getOrNull() ?: return
         active.forEach { sbn ->
             val n = sbn.notification ?: return@forEach
-            val maxProgress = n.extras?.getInt(Notification.EXTRA_PROGRESS_MAX, 0) ?: 0
-            if (isCallNotification(n) ||
-                maxProgress > 0 ||
-                isTimerNotification(
-                    sbn.packageName,
-                    n,
-                    n.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty(),
-                    n.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
-                )
-            ) {
+            val isOngoing = (n.flags and Notification.FLAG_ONGOING_EVENT) != 0
+            if (isOngoing || isCallNotification(n)) {
                 onNotificationPosted(sbn)
             }
         }
@@ -317,18 +394,20 @@ class IslandNotificationListenerService : NotificationListenerService() {
         val speed = playbackState?.playbackSpeed?.takeIf { it > 0f } ?: 1f
         val isPlaying = stateCode == PlaybackState.STATE_PLAYING || stateCode == PlaybackState.STATE_BUFFERING
 
-        val playback = IslandEvent.MediaPlayback(
-            packageName = controller.packageName,
-            title = title,
-            artist = artist,
-            albumArt = artScaled,
-            isPlaying = isPlaying,
-            positionMs = positionMs,
-            durationMs = durationMs,
-            playbackSpeed = speed,
-            updatedAtElapsedMs = SystemClock.elapsedRealtime()
+        IslandEventBus.setMediaSession(
+            controller,
+            IslandEvent.MediaPlayback(
+                packageName = controller.packageName,
+                title = title,
+                artist = artist,
+                albumArt = artScaled,
+                isPlaying = isPlaying,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                playbackSpeed = speed,
+                updatedAtElapsedMs = SystemClock.elapsedRealtime()
+            )
         )
-        IslandEventBus.setMediaSession(controller, playback)
     }
 
     private fun isCallNotification(notification: Notification): Boolean {
@@ -337,12 +416,44 @@ class IslandNotificationListenerService : NotificationListenerService() {
         return template.contains("CallStyle", ignoreCase = true)
     }
 
-    private fun isTimerNotification(
-        pkg: String,
-        notification: Notification,
-        title: String,
-        text: String
-    ): Boolean {
+    private fun isScreenRecordingNotification(pkg: String, title: String, text: String): Boolean {
+        val hint = "$title $text".lowercase()
+        if (hint.contains("call record")) return false
+        return hint.contains("screen record") ||
+            hint.contains("recording screen") ||
+            hint.contains("recording your screen") ||
+            (pkg.contains("screenrecorder", ignoreCase = true) && hint.contains("record"))
+    }
+
+    private fun isHotspotNotification(pkg: String, title: String, text: String): Boolean {
+        val hint = "$title $text".lowercase()
+        val isSystem = pkg == "com.android.settings" || pkg == "com.android.systemui" || pkg.contains("tether")
+        return isSystem && (hint.contains("hotspot") || hint.contains("tethering"))
+    }
+
+    private fun isNavigationNotification(pkg: String, notification: Notification, title: String, text: String): Boolean {
+        if (notification.category == Notification.CATEGORY_NAVIGATION) return true
+        val isNavApp = pkg == "com.google.android.apps.maps" || pkg == "com.waze"
+        if (!isNavApp) return false
+        val combined = "$title $text"
+        return distanceRegex.containsMatchIn(combined) ||
+            combined.contains("turn ", ignoreCase = true) ||
+            combined.contains("head ", ignoreCase = true) ||
+            combined.contains("continue ", ignoreCase = true) ||
+            combined.contains("exit ", ignoreCase = true)
+    }
+
+    private fun detectNavDirection(text: String): NavDirection {
+        val lower = text.lowercase()
+        return when {
+            lower.contains("u-turn") || lower.contains("u turn") -> NavDirection.UTURN
+            lower.contains("left") -> NavDirection.LEFT
+            lower.contains("right") -> NavDirection.RIGHT
+            else -> NavDirection.STRAIGHT
+        }
+    }
+
+    private fun isTimerNotification(pkg: String, notification: Notification, title: String, text: String): Boolean {
         val extras = notification.extras ?: return false
         val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
         if (!isOngoing) return false
@@ -358,12 +469,25 @@ class IslandNotificationListenerService : NotificationListenerService() {
             hint.contains("clock") || hint.contains("alarm") || hint.contains("deskclock")
     }
 
-    private fun resolveAppName(pkg: String): String {
-        return runCatching {
+    private fun isDownloadNotification(pkg: String, notification: Notification, title: String, text: String): Boolean {
+        if (notification.category == Notification.CATEGORY_PROGRESS) return true
+        val knownPkg = pkg == "com.android.chrome" ||
+            pkg == "com.android.vending" ||
+            pkg == "com.android.bluetooth" ||
+            pkg == "com.android.providers.downloads" ||
+            pkg.contains("browser", ignoreCase = true)
+        if (knownPkg) return true
+        val hint = "$title $text".lowercase()
+        return hint.contains("download") || hint.contains("upload") ||
+            hint.contains("transfer") || hint.contains("receiving") ||
+            hint.contains("sending") || hint.contains("install") || hint.contains("updating")
+    }
+
+    private fun resolveAppName(pkg: String): String =
+        runCatching {
             val info = packageManager.getApplicationInfo(pkg, 0)
             packageManager.getApplicationLabel(info).toString()
         }.getOrDefault(pkg)
-    }
 
     private fun extractNotificationIcon(notification: Notification): Bitmap? {
         val largeIcon = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -380,12 +504,11 @@ class IslandNotificationListenerService : NotificationListenerService() {
         }
     }
 
-    private fun loadIconBitmap(icon: Icon): Bitmap? {
-        return runCatching {
+    private fun loadIconBitmap(icon: Icon): Bitmap? =
+        runCatching {
             val drawable = icon.loadDrawable(this) ?: return null
             drawableToBitmap(drawable, 128)
         }.getOrNull()
-    }
 
     private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
         if (drawable is BitmapDrawable && drawable.bitmap != null) {
