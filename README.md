@@ -2,6 +2,10 @@
 
 Pure-black OLED Dynamic Island overlay app for Android built with **Kotlin**, **Jetpack Compose**, **Material 3 Expressive spring physics**, **DataStore Preferences**, **Quick Settings `TileService`**, and **Shizuku** integration.
 
+## Download
+- **Latest APK (`v1.3.0` Debug):** [Download `ExpressiveIsland-v1.3.0-debug.apk`](https://github.com/DENJI-FR/ExpressiveIsland/raw/main/ExpressiveIsland-v1.3.0-debug.apk)
+- **Previous Builds:** [`apk` branch](https://github.com/DENJI-FR/ExpressiveIsland/tree/apk)
+
 ## Design System
 - Pure-black OLED canvas: `#000000`
 - Rounded cards: `#14161B` (`24.dp` radius)
