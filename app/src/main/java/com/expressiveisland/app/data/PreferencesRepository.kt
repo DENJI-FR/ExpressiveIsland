@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.expressiveisland.app.gestures.GestureAction
 import com.expressiveisland.app.model.AppThemeMode
 import com.expressiveisland.app.model.BurnInLevel
 import com.expressiveisland.app.model.DisplayProfileConfig
@@ -56,6 +57,12 @@ class PreferencesRepository(private val context: Context) {
         val LANDSCAPE_CONFIG_JSON = stringPreferencesKey("landscape_config_json")
         val SHORTCUT_PACKAGES = stringSetPreferencesKey("compatibility_shortcut_packages")
         val ENABLED_INTEGRATIONS = stringSetPreferencesKey("enabled_integrations")
+        val SINGLE_TAP_ACTION = stringPreferencesKey("gesture_single_tap_action")
+        val DOUBLE_TAP_ACTION = stringPreferencesKey("gesture_double_tap_action")
+        val LONG_PRESS_ACTION = stringPreferencesKey("gesture_long_press_action")
+        val SWIPE_UP_TO_DISMISS = booleanPreferencesKey("gesture_swipe_up_to_dismiss")
+        val SWIPE_HORIZONTAL_SWITCH = booleanPreferencesKey("gesture_swipe_horizontal_switch")
+        val HAPTIC_FEEDBACK_ENABLED = booleanPreferencesKey("gesture_haptic_feedback_enabled")
     }
 
     val settingsFlow: Flow<IslandSettings> = context.islandDataStore.data
@@ -98,7 +105,22 @@ class PreferencesRepository(private val context: Context) {
                 landscapeConfig = landscape,
                 compatibilityShortcutPackages = prefs[Keys.SHORTCUT_PACKAGES] ?: emptySet(),
                 enabledIntegrations = prefs[Keys.ENABLED_INTEGRATIONS]
-                    ?: setOf("Media", "Calls", "Timers", "Charging", "Bluetooth")
+                    ?: setOf("Media", "Calls", "Timers", "Charging", "Bluetooth"),
+                singleTapAction = GestureAction.fromName(
+                    prefs[Keys.SINGLE_TAP_ACTION],
+                    GestureAction.EXPAND_COLLAPSE
+                ),
+                doubleTapAction = GestureAction.fromName(
+                    prefs[Keys.DOUBLE_TAP_ACTION],
+                    GestureAction.OPEN_SOURCE_APP
+                ),
+                longPressAction = GestureAction.fromName(
+                    prefs[Keys.LONG_PRESS_ACTION],
+                    GestureAction.TAKE_SCREENSHOT
+                ),
+                swipeUpToDismiss = prefs[Keys.SWIPE_UP_TO_DISMISS] ?: true,
+                swipeHorizontalSwitch = prefs[Keys.SWIPE_HORIZONTAL_SWITCH] ?: true,
+                hapticFeedbackEnabled = prefs[Keys.HAPTIC_FEEDBACK_ENABLED] ?: true
             )
         }
 
@@ -224,5 +246,29 @@ class PreferencesRepository(private val context: Context) {
             if (enabled) current.add(name) else current.remove(name)
             prefs[Keys.ENABLED_INTEGRATIONS] = current
         }
+    }
+
+    suspend fun setSingleTapAction(action: GestureAction) {
+        context.islandDataStore.edit { it[Keys.SINGLE_TAP_ACTION] = action.name }
+    }
+
+    suspend fun setDoubleTapAction(action: GestureAction) {
+        context.islandDataStore.edit { it[Keys.DOUBLE_TAP_ACTION] = action.name }
+    }
+
+    suspend fun setLongPressAction(action: GestureAction) {
+        context.islandDataStore.edit { it[Keys.LONG_PRESS_ACTION] = action.name }
+    }
+
+    suspend fun setSwipeUpToDismiss(enabled: Boolean) {
+        context.islandDataStore.edit { it[Keys.SWIPE_UP_TO_DISMISS] = enabled }
+    }
+
+    suspend fun setSwipeHorizontalSwitch(enabled: Boolean) {
+        context.islandDataStore.edit { it[Keys.SWIPE_HORIZONTAL_SWITCH] = enabled }
+    }
+
+    suspend fun setHapticFeedbackEnabled(enabled: Boolean) {
+        context.islandDataStore.edit { it[Keys.HAPTIC_FEEDBACK_ENABLED] = enabled }
     }
 }

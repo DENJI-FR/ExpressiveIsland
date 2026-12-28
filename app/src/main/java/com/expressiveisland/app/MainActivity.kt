@@ -274,7 +274,14 @@ class MainActivity : ComponentActivity() {
 
                     composable(IslandRoutes.SHORTCUTS_GESTURES) {
                         ShortcutsGesturesScreen(
+                            settings = settings,
                             onBack = { navController.popBackStack() },
+                            onSelectSingleTap = { action -> scope.launch { repo.setSingleTapAction(action) } },
+                            onSelectDoubleTap = { action -> scope.launch { repo.setDoubleTapAction(action) } },
+                            onSelectLongPress = { action -> scope.launch { repo.setLongPressAction(action) } },
+                            onToggleSwipeUpToDismiss = { enabled -> scope.launch { repo.setSwipeUpToDismiss(enabled) } },
+                            onToggleSwipeHorizontalSwitch = { enabled -> scope.launch { repo.setSwipeHorizontalSwitch(enabled) } },
+                            onToggleHapticFeedback = { enabled -> scope.launch { repo.setHapticFeedbackEnabled(enabled) } },
                             onOpenAppCompatibility = { navController.navigate(IslandRoutes.APP_COMPATIBILITY) }
                         )
                     }

@@ -1,6 +1,7 @@
 package com.expressiveisland.app.model
 
 import androidx.compose.ui.graphics.ImageBitmap
+import com.expressiveisland.app.gestures.GestureAction
 import kotlinx.serialization.Serializable
 
 enum class BurnInLevel(
@@ -108,7 +109,13 @@ data class IslandSettings(
     val portraitConfig: DisplayProfileConfig = DisplayProfileConfig(enabled = true),
     val landscapeConfig: DisplayProfileConfig = DisplayProfileConfig(enabled = false),
     val compatibilityShortcutPackages: Set<String> = emptySet(),
-    val enabledIntegrations: Set<String> = setOf("Media", "Calls", "Timers", "Charging", "Bluetooth")
+    val enabledIntegrations: Set<String> = setOf("Media", "Calls", "Timers", "Charging", "Bluetooth"),
+    val singleTapAction: GestureAction = GestureAction.EXPAND_COLLAPSE,
+    val doubleTapAction: GestureAction = GestureAction.OPEN_SOURCE_APP,
+    val longPressAction: GestureAction = GestureAction.TAKE_SCREENSHOT,
+    val swipeUpToDismiss: Boolean = true,
+    val swipeHorizontalSwitch: Boolean = true,
+    val hapticFeedbackEnabled: Boolean = true
 ) {
     val activeBurnInSubtitle: String
         get() = if (burnInEnabled) burnInLevel.displayName else "Off"

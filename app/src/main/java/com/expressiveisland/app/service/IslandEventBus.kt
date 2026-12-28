@@ -151,6 +151,15 @@ object IslandEventBus {
     private val _currentEvent = MutableStateFlow<IslandEvent>(IslandEvent.Idle)
     val currentEvent: StateFlow<IslandEvent> = _currentEvent.asStateFlow()
 
+    private val _activeActivityCount = MutableStateFlow(0)
+    val activeActivityCount: StateFlow<Int> = _activeActivityCount.asStateFlow()
+
+    private val _activeActivityIndex = MutableStateFlow(0)
+    val activeActivityIndex: StateFlow<Int> = _activeActivityIndex.asStateFlow()
+
+    @Volatile
+    private var manualSelectedKey: String? = null
+
     private val _liveCalibrationOverride = MutableStateFlow<LiveCalibrationOverride?>(null)
     val liveCalibrationOverride: StateFlow<LiveCalibrationOverride?> = _liveCalibrationOverride.asStateFlow()
 
@@ -292,15 +301,59 @@ object IslandEventBus {
         recomputeCurrentEvent()
     }
 
+    private fun activeCandidates(): List<Pair<String, IslandEvent>> {
+        val list = ArrayList<Pair<String, IslandEvent>>(5)
+        _activeCall.value?.let { list.add("call:${it.key}" to it) }
+        _activeMedia.value?.let { list.add("media:${it.packageName}" to it) }
+        _activeTimer.value?.let { list.add("timer:${it.key}" to it) }
+        _activeDownload.value?.let { list.add("download:${it.key}" to it) }
+        _latestNotification.value?.let { list.add("notif:${it.key}" to it) }
+        return list
+    }
+
+    fun cycleActivity(delta: Int): IslandEvent? {
+        val candidates = activeCandidates()
+        if (candidates.size <= 1) return _currentEvent.value
+        val currentIdx = candidates.indexOfFirst { (_, ev) ->
+            ev::class == _currentEvent.value::class
+        }.takeIf { it >= 0 } ?: 0
+        val nextIdx = ((currentIdx + delta) % candidates.size + candidates.size) % candidates.size
+        manualSelectedKey = candidates[nextIdx].first
+        _transientEvent.value = null
+        recomputeCurrentEvent()
+        return _currentEvent.value
+    }
+
     fun recomputeCurrentEvent() {
         val transient = _transientEvent.value
+        val candidates = activeCandidates()
+        _activeActivityCount.value = candidates.size
+
+        if (transient != null) {
+            _currentEvent.value = transient
+            val idx = candidates.indexOfFirst { it.second::class == transient::class }.coerceAtLeast(0)
+            _activeActivityIndex.value = idx
+            return
+        }
+
+        val manual = manualSelectedKey
+        if (manual != null) {
+            val matchIdx = candidates.indexOfFirst { it.first == manual }
+            if (matchIdx >= 0) {
+                _activeActivityIndex.value = matchIdx
+                _currentEvent.value = candidates[matchIdx].second
+                return
+            } else {
+                manualSelectedKey = null
+            }
+        }
+
         val call = _activeCall.value
         val media = _activeMedia.value
         val timer = _activeTimer.value
         val download = _activeDownload.value
 
-        _currentEvent.value = when {
-            transient != null -> transient
+        val chosen = when {
             call != null -> call
             media != null && media.isPlaying -> media
             timer != null -> timer
@@ -308,6 +361,10 @@ object IslandEventBus {
             media != null -> media
             else -> IslandEvent.Idle
         }
+        _currentEvent.value = chosen
+        _activeActivityIndex.value = candidates
+            .indexOfFirst { it.second === chosen }
+            .coerceAtLeast(0)
     }
 
     fun toggleMediaPlayPause() {

@@ -68,11 +68,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.expressiveisland.app.model.IslandSettings
 import com.expressiveisland.app.service.IslandEventBus
 import com.expressiveisland.app.ui.components.CapsuleOutlineBadge
 import com.expressiveisland.app.ui.components.CapsulePreviewState
+import com.expressiveisland.app.ui.components.ExpandedMediaPlayerCard
 import com.expressiveisland.app.ui.components.ExpressiveCapsulePreview
 import com.expressiveisland.app.ui.components.IconBadge
 import com.expressiveisland.app.ui.components.IslandCard
@@ -82,6 +84,7 @@ import com.expressiveisland.app.ui.components.IslandToggleRow
 import com.expressiveisland.app.ui.components.IslandTopBar
 import com.expressiveisland.app.ui.components.SectionHeader
 import com.expressiveisland.app.ui.components.SegmentedPillSelector
+import com.expressiveisland.app.ui.components.openAudioOutputSwitcher
 import com.expressiveisland.app.ui.theme.IslandMotion
 import com.expressiveisland.app.ui.theme.IslandTheme
 import com.expressiveisland.app.ui.theme.expressivePressScale
@@ -111,7 +114,7 @@ fun AppearanceScreen(
     var previewState by remember { mutableStateOf(CapsulePreviewState.IDLE) }
 
     var isPlayingSample by remember { mutableStateOf(false) }
-    var sampleProgress by remember { mutableFloatStateOf(0.36f) }
+    var sampleProgress by remember { mutableFloatStateOf(0.50f) }
     var mediaTickerMs by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(liveMedia, isPlayingSample) {
@@ -403,26 +406,14 @@ fun AppearanceScreen(
                         }
                     }
                 } else {
+                    val context = LocalContext.current
                     val smoothRadius by animateDpAsState(
                         targetValue = settings.expandedCardCornerRadiusDp.dp,
                         animationSpec = IslandMotion.spatialSpring(),
                         label = "expandedCornerRadius"
                     )
                     val media = liveMedia
-                    val isPlayingNow = media?.isPlaying ?: isPlayingSample
-                    val computedProgress = if (media != null && media.durationMs > 0L) {
-                        val posMs = media.estimatedPositionMs(
-                            nowElapsedMs = if (mediaTickerMs > 0L) mediaTickerMs else android.os.SystemClock.elapsedRealtime()
-                        )
-                        (posMs.toFloat() / media.durationMs.toFloat()).coerceIn(0f, 1f)
-                    } else {
-                        sampleProgress
-                    }
-                    val animatedProgress by animateFloatAsState(
-                        targetValue = computedProgress,
-                        animationSpec = tween(90),
-                        label = "sampleProgress"
-                    )
+                    val previewDurationMs = 154_000L // 2:34 sample track -> 1:17 / -1:17 at 50%
 
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
@@ -430,194 +421,62 @@ fun AppearanceScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         item {
-                            IslandCard {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 18.dp, vertical = 18.dp)
-                                ) {
-                                    Text(
-                                        text = if (media != null) "LIVE MEDIA SESSION" else "PREVIEW",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (media != null) palette.statusGreen else palette.sectionLabel
-                                    )
-                                    Spacer(modifier = Modifier.height(14.dp))
-                                    Surface(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(smoothRadius),
-                                        color = Color(0xFF1A2230),
-                                        border = BorderStroke(1.dp, Color(0xFF2B3445))
-                                    ) {
-                                        Column(modifier = Modifier.padding(20.dp)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                val art = media?.albumArt
-                                                if (art != null && !art.isRecycled) {
-                                                    Image(
-                                                        bitmap = art.asImageBitmap(),
-                                                        contentDescription = media.title,
-                                                        contentScale = ContentScale.Crop,
-                                                        modifier = Modifier
-                                                            .size(64.dp)
-                                                            .clip(RoundedCornerShape(16.dp))
-                                                    )
-                                                } else {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(64.dp)
-                                                            .clip(RoundedCornerShape(16.dp))
-                                                            .background(
-                                                                Brush.linearGradient(
-                                                                    listOf(Color(0xFF3E4C6E), Color(0xFF232A3C))
-                                                                )
-                                                            ),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.Image,
-                                                            contentDescription = null,
-                                                            tint = Color(0xFF9FB0D4),
-                                                            modifier = Modifier.size(32.dp)
-                                                        )
-                                                    }
-                                                }
-                                                Spacer(modifier = Modifier.width(16.dp))
-                                                Column {
-                                                    Text(
-                                                        text = media?.title ?: "Midnight Drive",
-                                                        style = MaterialTheme.typography.titleMedium.copy(
-                                                            fontSize = 18.sp
-                                                        ),
-                                                        color = Color.White,
-                                                        maxLines = 1
-                                                    )
-                                                    Spacer(modifier = Modifier.height(4.dp))
-                                                    Text(
-                                                        text = media?.artist?.ifBlank { media.packageName } ?: "Sample artist",
-                                                        style = MaterialTheme.typography.bodyLarge,
-                                                        color = Color(0xFF9CA3AF),
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            }
-                                            Spacer(modifier = Modifier.height(20.dp))
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(4.dp)
-                                                    .clip(RoundedCornerShape(50))
-                                                    .background(Color(0xFF394254)),
-                                                contentAlignment = Alignment.CenterStart
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth(animatedProgress.coerceIn(0.02f, 1f))
-                                                        .height(4.dp)
-                                                        .background(Color(0xFFB5CCE8))
-                                                )
-                                            }
-                                            Spacer(modifier = Modifier.height(6.dp))
-                                            val totalSec = if (media != null && media.durationMs > 0L) {
-                                                (media.durationMs / 1000L).toInt()
-                                            } else {
-                                                236
-                                            }
-                                            val elapsedSec = (totalSec * animatedProgress).roundToInt()
-                                            val remainingSec = (totalSec - elapsedSec).coerceAtLeast(0)
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween
-                                            ) {
-                                                Text(
-                                                    text = formatSeconds(elapsedSec),
-                                                    fontSize = 12.sp,
-                                                    color = Color(0xFFD1D5DB)
-                                                )
-                                                Text(
-                                                    text = "-${formatSeconds(remainingSec)}",
-                                                    fontSize = 12.sp,
-                                                    color = Color(0xFFD1D5DB)
-                                                )
-                                            }
-                                            Spacer(modifier = Modifier.height(14.dp))
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Spacer(modifier = Modifier.weight(1f))
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(40.dp)
-                                                        .expressivePressScale(0.88f)
-                                                        .clip(CircleShape)
-                                                        .background(Color(0xFF252E3F))
-                                                        .clickable {
-                                                            if (media != null) {
-                                                                IslandEventBus.skipToPrevious()
-                                                            } else {
-                                                                sampleProgress = (sampleProgress - 0.15f).coerceAtLeast(0f)
-                                                            }
-                                                        },
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(Icons.Rounded.SkipPrevious, null, tint = Color.White)
-                                                }
-                                                Spacer(modifier = Modifier.width(10.dp))
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(54.dp)
-                                                        .expressivePressScale(0.88f)
-                                                        .clip(CircleShape)
-                                                        .background(Color.White)
-                                                        .clickable {
-                                                            if (media != null) {
-                                                                IslandEventBus.toggleMediaPlayPause()
-                                                            } else {
-                                                                isPlayingSample = !isPlayingSample
-                                                            }
-                                                        },
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(
-                                                        imageVector = if (isPlayingNow) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                                        contentDescription = if (isPlayingNow) "Pause" else "Play",
-                                                        tint = Color.Black,
-                                                        modifier = Modifier.size(28.dp)
-                                                    )
-                                                }
-                                                Spacer(modifier = Modifier.width(10.dp))
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(40.dp)
-                                                        .expressivePressScale(0.88f)
-                                                        .clip(CircleShape)
-                                                        .background(Color(0xFF252E3F))
-                                                        .clickable {
-                                                            if (media != null) {
-                                                                IslandEventBus.skipToNext()
-                                                            } else {
-                                                                sampleProgress = (sampleProgress + 0.15f).coerceAtMost(1f)
-                                                            }
-                                                        },
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(Icons.Rounded.SkipNext, null, tint = Color.White)
-                                                }
-                                                Box(
-                                                    modifier = Modifier.weight(1f),
-                                                    contentAlignment = Alignment.CenterEnd
-                                                ) {
-                                                    Text(
-                                                        text = "••••",
-                                                        color = Color(0xFF9CA3AF),
-                                                        fontSize = 14.sp,
-                                                        letterSpacing = 2.sp
-                                                    )
-                                                }
-                                            }
-                                        }
+                            Text(
+                                text = if (media != null) "LIVE MEDIA SESSION" else "PREVIEW",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (media != null) palette.statusGreen else palette.sectionLabel,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            ExpandedMediaPlayerCard(
+                                title = media?.title ?: "Midnight Drive",
+                                artist = media?.artist?.ifBlank { media.packageName } ?: "Sample artist",
+                                albumArt = media?.albumArt,
+                                isPlaying = media?.isPlaying ?: isPlayingSample,
+                                positionMs = media?.positionMs ?: (previewDurationMs * sampleProgress).toLong(),
+                                durationMs = media?.durationMs ?: previewDurationMs,
+                                updatedAtElapsedMs = media?.updatedAtElapsedMs ?: android.os.SystemClock.elapsedRealtime(),
+                                playbackSpeed = media?.playbackSpeed ?: 1f,
+                                cornerRadiusDp = smoothRadius,
+                                onPlayPause = {
+                                    if (media != null) {
+                                        IslandEventBus.toggleMediaPlayPause()
+                                    } else {
+                                        isPlayingSample = !isPlayingSample
                                     }
+                                },
+                                onPrevious = {
+                                    if (media != null) {
+                                        IslandEventBus.skipToPrevious()
+                                    } else {
+                                        sampleProgress = (sampleProgress - 0.15f).coerceAtLeast(0f)
+                                    }
+                                },
+                                onNext = {
+                                    if (media != null) {
+                                        IslandEventBus.skipToNext()
+                                    } else {
+                                        sampleProgress = (sampleProgress + 0.15f).coerceAtMost(1f)
+                                    }
+                                },
+                                onSeekTo = { targetMs ->
+                                    if (media != null) {
+                                        IslandEventBus.seekTo(targetMs)
+                                    } else {
+                                        sampleProgress = (targetMs.toFloat() / previewDurationMs.toFloat()).coerceIn(0f, 1f)
+                                    }
+                                },
+                                onOpenSourceOrOutput = {
+                                    if (media != null) {
+                                        IslandEventBus.openActiveMediaApp()
+                                    } else {
+                                        openAudioOutputSwitcher(context)
+                                    }
+                                },
+                                onHeaderClick = {
+                                    if (media != null) IslandEventBus.openActiveMediaApp()
                                 }
-                            }
+                            )
                         }
 
                         item {

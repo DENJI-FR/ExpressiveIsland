@@ -237,67 +237,6 @@ fun NotificationsScreen(
 }
 
 @Composable
-fun ShortcutsGesturesScreen(
-    onBack: () -> Unit,
-    onOpenAppCompatibility: () -> Unit
-) {
-    val palette = IslandTheme.palette
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(palette.background)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-    ) {
-        IslandTopBar(title = "Shortcuts & Gestures", onBack = onBack)
-        LazyColumn(
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            item {
-                IslandCard {
-                    Column(modifier = Modifier.padding(18.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconBadge(icon = Icons.Rounded.TouchApp)
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Capsule gestures",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = "Tap to expand active media or alerts; long-press for quick pause controls.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.textSecondary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            item {
-                IslandCard(onClick = onOpenAppCompatibility) {
-                    Column(modifier = Modifier.padding(18.dp)) {
-                        Text(
-                            text = "App compatibility shortcuts",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = palette.textPrimary
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Configure apps that automatically pause Expressive Island when launched.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.textSecondary
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 fun DiagnosticsScreen(
     settings: IslandSettings,
     permissions: AllPermissionStatuses,

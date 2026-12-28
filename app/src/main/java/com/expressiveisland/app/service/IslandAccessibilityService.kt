@@ -42,6 +42,7 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.expressiveisland.app.ExpressiveIslandApp
+import com.expressiveisland.app.gestures.GestureActionExecutor
 import com.expressiveisland.app.model.DisplayProfileConfig
 import com.expressiveisland.app.model.ExpandedCardPosition
 import com.expressiveisland.app.model.HorizontalAlignment
@@ -106,6 +107,8 @@ class IslandAccessibilityService : AccessibilityService() {
     private var uiEffectAlpha by mutableStateOf(1f)
     private var uiProfile by mutableStateOf(DisplayProfileConfig(enabled = true))
     private var uiReplyFocused by mutableStateOf(false)
+    private var uiActivityCount by mutableStateOf(0)
+    private var uiActivityIndex by mutableStateOf(0)
 
     private var liveCalibration: LiveCalibrationOverride? = null
     private var masterOverride: Boolean? = null
@@ -270,6 +273,13 @@ class IslandAccessibilityService : AccessibilityService() {
             }
         }
 
+        serviceScope.launch {
+            IslandEventBus.activeActivityCount.collectLatest { uiActivityCount = it }
+        }
+        serviceScope.launch {
+            IslandEventBus.activeActivityIndex.collectLatest { uiActivityIndex = it }
+        }
+
         startBurnInLoop()
     }
 
@@ -400,7 +410,7 @@ class IslandAccessibilityService : AccessibilityService() {
                 val displayWidthDp = (resources.displayMetrics.widthPixels / resources.displayMetrics.density).dp
                 val idleWidth = (settings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(64, 210)
                 val idleHeight = (34 + profile.capsuleHeightDeltaDp).coerceIn(22, 58)
-                val expandedWidth = (displayWidthDp - 24.dp).coerceAtLeast(280.dp)
+                val expandedWidth = (displayWidthDp - 32.dp).coerceAtLeast(280.dp)
 
                 Box(
                     modifier = Modifier.fillMaxWidth(),
@@ -420,11 +430,41 @@ class IslandAccessibilityService : AccessibilityService() {
                         highlightColorHex = settings.highlightColorHex,
                         contentAlpha = uiContentAlpha,
                         effectAlpha = uiEffectAlpha,
+                        activeActivityCount = uiActivityCount,
+                        activeActivityIndex = uiActivityIndex,
+                        singleTapAction = settings.singleTapAction,
+                        doubleTapAction = settings.doubleTapAction,
+                        longPressAction = settings.longPressAction,
+                        swipeUpToDismiss = settings.swipeUpToDismiss,
+                        swipeHorizontalSwitch = settings.swipeHorizontalSwitch,
+                        hapticFeedbackEnabled = settings.hapticFeedbackEnabled,
+                        onExecuteAction = { action ->
+                            GestureActionExecutor.execute(
+                                action = action,
+                                context = this@IslandAccessibilityService,
+                                accessibilityService = this@IslandAccessibilityService,
+                                activeEvent = uiEvent,
+                                onToggleExpandCollapse = {
+                                    if (uiEvent != IslandEvent.Idle) {
+                                        val next = if (uiIslandState == IslandState.EXPANDED) {
+                                            IslandState.COMPACT
+                                        } else {
+                                            transientClearJob?.cancel()
+                                            IslandState.EXPANDED
+                                        }
+                                        setIslandStateInternal(next)
+                                    }
+                                }
+                            )
+                        },
                         onStateChange = { target ->
                             if (target == IslandState.EXPANDED) {
                                 transientClearJob?.cancel()
                             }
                             setIslandStateInternal(target)
+                        },
+                        onCycleActivity = { delta ->
+                            IslandEventBus.cycleActivity(delta)
                         },
                         onReplyFocusChange = { focused ->
                             if (uiReplyFocused != focused) {
@@ -538,16 +578,15 @@ class IslandAccessibilityService : AccessibilityService() {
         val yPx: Int
 
         if (expandedBounds) {
-            windowWidthPx = (displayWidthPx - dp(16f)).coerceAtLeast(dp(280f))
+            windowWidthPx = (displayWidthPx - dp(32f)).coerceAtLeast(dp(280f))
             windowHeightPx = WindowManager.LayoutParams.WRAP_CONTENT
             xPx = 0
             val cardPos = ExpandedCardPosition.fromName(profile.expandedCardPosition)
-            val baseTop = if (cardPos == ExpandedCardPosition.BELOW_STATUS_BAR) {
-                getStatusBarHeightPx() + dp(6f)
+            yPx = if (cardPos == ExpandedCardPosition.BELOW_STATUS_BAR) {
+                getStatusBarHeightPx() + dp(8f)
             } else {
-                dp(4f)
+                (dp(6f) + verticalOffsetPx).coerceAtLeast(dp(4f))
             }
-            yPx = baseTop + verticalOffsetPx
         } else {
             val baseWidthDp = (uiSettings.capsuleWidthDp + profile.capsuleWidthDeltaDp).coerceIn(64, 210)
             val baseHeightDp = (34 + profile.capsuleHeightDeltaDp).coerceIn(22, 58)
