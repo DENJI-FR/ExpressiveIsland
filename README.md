@@ -4,7 +4,8 @@ Compiled Android builds from [`DENJI-FR/ExpressiveIsland`](https://github.com/DE
 
 | Build | Source Commit | File | Download |
 | --- | --- | --- | --- |
-| **`v1.2.0` (Debug)** | `bcc0b6c` | `ExpressiveIsland-v1.2.0-debug.apk` | [Download APK](https://github.com/DENJI-FR/ExpressiveIsland/raw/apk/ExpressiveIsland-v1.2.0-debug.apk) |
+| **`v1.3.0` (Debug)** | `0017b53` | `ExpressiveIsland-v1.3.0-debug.apk` | [Download APK](https://github.com/DENJI-FR/ExpressiveIsland/raw/apk/ExpressiveIsland-v1.3.0-debug.apk) |
+| `v1.2.0` (Debug) | `bcc0b6c` | `ExpressiveIsland-v1.2.0-debug.apk` | [Download APK](https://github.com/DENJI-FR/ExpressiveIsland/raw/apk/ExpressiveIsland-v1.2.0-debug.apk) |
 | `v1.1.0` (Debug) | `7087fe2` | `ExpressiveIsland-v1.1.0-debug.apk` | [Download APK](https://github.com/DENJI-FR/ExpressiveIsland/raw/apk/ExpressiveIsland-v1.1.0-debug.apk) |
 | `v1.0.0` (Debug) | `95df889` | `ExpressiveIsland-v1.0.0-debug.apk` | [Download APK](https://github.com/DENJI-FR/ExpressiveIsland/raw/apk/ExpressiveIsland-v1.0.0-debug.apk) |
 
